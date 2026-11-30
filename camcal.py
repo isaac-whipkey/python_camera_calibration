@@ -1610,7 +1610,7 @@ def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, cali
     out_dir = Path("captures") / f"{cfg['camera_name']}_{cio.run_stamp()}"
     session = CaptureSession(b["cols"], b["rows"], (W, H), out_dir, a["max_edge_width_px"])
     _info(f"Camera gives {W}x{H}. A calibration is only valid at this resolution and focus setting.")
-    _info(f"Saving views to {out_dir}. Hold the board still in each new position; the window shows what to do next.")
+    _info(f"Views will be saved to {out_dir}. Hold the board still in each new position; the window shows what to do next.")
     win = "camcal capture"
     t0 = time.monotonic()
     k = 0
