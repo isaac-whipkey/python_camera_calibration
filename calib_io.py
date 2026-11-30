@@ -52,6 +52,10 @@ class InputError(CamcalError):
     exit_code = 1
 
 
+class ImageSizeError(InputError, ValueError):
+    """An image does not match the calibration's resolution (exit code 1)."""
+
+
 class CalibrationFailed(CamcalError):
     """The data could not produce a calibration (exit code 2)."""
 
@@ -205,7 +209,7 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 raise _unknown_key_error(section, k, list(DEFAULT_CONFIG[section]))
 
     name = str(out.get("camera_name") or "").strip()
-    if not name or not re.fullmatch(r"[A-Za-z0-9_.\-]+", name):
+    if not name or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*", name):
         raise ConfigError(
             f"camera_name must use only letters, numbers, '_', '-' or '.' (got {out.get('camera_name')!r})."
         )
@@ -525,6 +529,7 @@ def load_calibration(path: os.PathLike) -> CalibrationResult:
 # --------------------------------------------------------------------------- frame sources
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 ASSUMED_FOLDER_FPS = 24.0
+MIN_VIDEO_FOLDER_FRAMES = 150  # fewer numbered images are treated as separate photos, not video frames
 TIMESTAMPS_FILE = "timestamps.json"
 TARGET_ANALYSIS_FPS = 8.0  # auto stride analyses about this many frames per second of video
 
@@ -607,7 +612,8 @@ class FrameSource:
                 m = re.findall(r"\d+", p.stem)
                 nums.append(int(m[-1]) if m else None)
             consecutive = False
-            if all(n is not None for n in nums) and len(set(nums)) == len(nums) and len(nums) > 1:
+            if (all(n is not None for n in nums) and len(set(nums)) == len(nums)
+                    and len(nums) >= MIN_VIDEO_FOLDER_FRAMES):
                 steps = np.diff(sorted(nums))
                 consecutive = float(np.median(steps)) <= 30 and float(np.max(steps)) <= 300
             if consecutive:
@@ -697,15 +703,46 @@ class FrameSource:
             if 0 <= index < len(self._files):
                 return cv2.imread(str(self._files[index]), cv2.IMREAD_COLOR)
             return None
+        frames = self.read_frames([index])
+        return frames.get(index)
+
+    def read_frames(self, indices: Sequence[int]) -> Dict[int, np.ndarray]:
+        """Read several frames by index. Videos seek (fast); if seeking fails, one sequential pass."""
+        wanted = sorted({int(i) for i in indices if int(i) >= 0})
+        out: Dict[int, np.ndarray] = {}
+        if self.kind == "folder":
+            for i in wanted:
+                if i < len(self._files):
+                    img = cv2.imread(str(self._files[i]), cv2.IMREAD_COLOR)
+                    if img is not None:
+                        out[i] = img
+            return out
         cap = cv2.VideoCapture(str(self.path))
         try:
-            for _ in range(index):
-                if not cap.grab():
-                    return None
-            ok, img = cap.read()
-            return img if ok else None
+            for i in wanted:
+                if cap.set(cv2.CAP_PROP_POS_FRAMES, i):
+                    ok, img = cap.read()
+                    if ok and img is not None:
+                        out[i] = img
+            missing = [i for i in wanted if i not in out]
+            if missing:  # seeking unsupported: decode once from the start
+                cap.release()
+                cap = cv2.VideoCapture(str(self.path))
+                todo = set(missing)
+                idx = 0
+                while todo and idx <= max(todo):
+                    if idx in todo:
+                        ok, img = cap.read()
+                        if not ok:
+                            break
+                        out[idx] = img
+                        todo.discard(idx)
+                    elif not cap.grab():
+                        break
+                    idx += 1
         finally:
             cap.release()
+        return out
 
 
 # --------------------------------------------------------------------------- detection cache
@@ -832,7 +869,7 @@ class Undistorter:
     def undistort(self, image: np.ndarray) -> np.ndarray:
         h, w = image.shape[:2]
         if (w, h) != self.calib.image_size:
-            raise ValueError(
+            raise ImageSizeError(
                 f"Image is {w}x{h} but the calibration is for "
                 f"{self.calib.image_width}x{self.calib.image_height}."
             )

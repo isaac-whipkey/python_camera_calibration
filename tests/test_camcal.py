@@ -337,6 +337,7 @@ def test_8_real_video(video_run):
     assert abs(r.K[0, 0] / 712 - 1) < 0.01 and abs(r.K[1, 1] / 712 - 1) < 0.01
     assert abs(r.K[0, 2] - 655) < 10 and abs(r.K[1, 2] - 360) < 5
     assert "top" in o.summary  # the top of the image is the weakest area in this video
+    assert "focal length changed" in o.summary and "principal point" in o.summary  # worst of fx/fy, cx/cy
     assert not new_repo_files, f"files written outside the output folder: {new_repo_files}"
     assert elapsed < 60, f"took {elapsed:.0f} s"
     print(f"\nreal video: held-out {r.validation_rms:.3f} px, fx {r.K[0, 0]:.1f}, {elapsed:.0f} s")
@@ -412,17 +413,26 @@ def test_10e_missing_camera_gives_clear_error(capsys):
 
 
 # --------------------------------------------------------------------------- regression tests from the review
-def test_r1_randomly_numbered_photos_get_a_random_split(tmp_path):
-    src = tmp_path / "imgs"
-    render_views(src, 3, COLS, ROWS, seed=12)
+def test_r1_which_numbered_folders_count_as_video_frames(tmp_path):
+    def folder(name, names):
+        d = tmp_path / name
+        d.mkdir()
+        for n in names:
+            (d / n).write_bytes(b"")  # FrameSource only lists names until it reads
+        return cio.FrameSource(d)
+
     rng = np.random.default_rng(0)
-    for p in sorted(src.glob("*.png")):
-        p.rename(src / f"shot_{rng.integers(10**8, 10**9)}.png")
-    assert not cio.FrameSource(src).ordered
-    for k, p in enumerate(sorted(src.glob("*.png"))):
-        p.rename(src / f"frame_{k * 3:04d}.png")
-    fs = cio.FrameSource(src)
-    assert fs.ordered and "consecutive video frames" in fs.timing_note
+    assert not folder("random", [f"shot_{rng.integers(10**8, 10**9)}.png" for _ in range(200)]).ordered
+    assert not folder("photos", [f"IMG_{k:04d}.png" for k in range(1, 51)]).ordered  # 50 phone photos
+    big = folder("video", [f"frame_{k:05d}.png" for k in range(0, 600, 3)])  # extracted video, every 3rd frame
+    assert big.ordered and "consecutive video frames" in big.timing_note
+
+
+def test_r1b_short_recordings_still_get_a_held_out_check():
+    for n in (25, 40, 56):  # used to return no held-out frames at all
+        sp = cc.split_train_val(list(range(n)), [k / 24.0 for k in range(n)], ordered=True)
+        assert sp.method == "random" and len(sp.val) >= 5 and "optimistic" in sp.note
+        assert not set(sp.val) & set(sp.train)
 
 
 def test_r2_config_errors_name_their_source(tmp_path, capsys):
@@ -515,6 +525,90 @@ def test_r8_board_uses_configured_square(tmp_path, capsys):
     cfg.write_text("board:\n  cols: 9\n  rows: 6\n  square_size_m: 0.02\n")
     assert cc.main(["board", "--config", str(cfg), "--out", str(tmp_path / "b")]) == 0
     assert "20 mm squares" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- regression tests from the external review
+def test_x2_implausible_final_refit_is_not_saved(tmp_path, monkeypatch, capsys):
+    src = tmp_path / "imgs"
+    render_views(src, 40, COLS, ROWS, seed=11)
+    for k, p in enumerate(sorted(src.glob("view_*.png"))):
+        p.rename(src / f"frame_{k * 24:05d}.png")
+    cfg, _ = cio.load_config(None, {"board.cols": COLS, "board.rows": ROWS, "model": "plumb_bob",
+                                    "output_dir": str(tmp_path / "out"), "camera_name": "x2"})
+    real = cc.fit_with_pruning
+    calls = {"n": 0}
+
+    def wild(*a, **kw):
+        sf = real(*a, **kw)
+        calls["n"] += 1
+        if calls["n"] == 2:  # the final refit comes back with a broken principal point
+            sf.fit.K = sf.fit.K.copy()
+            sf.fit.K[0, 2] += 200
+        return sf
+
+    monkeypatch.setattr(cc, "fit_with_pruning", wild)
+    o = cc.run_calibration(cfg, src, make_report=False, progress=False)
+    saved = cio.load_calibration(o.latest_path)
+    assert abs(saved.K[0, 2] - 320) < 10  # the validated fit was saved, not the broken one
+    assert "not believable" in o.summary
+
+
+def test_x4_frames_added_on_the_last_backfill_are_checked(monkeypatch):
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=33, seed=14)
+    rng = np.random.default_rng(1)
+    bad = {30, 31, 32}
+    for b in bad:
+        views[b] = views[b] + rng.normal(0, 12, views[b].shape)
+    real_fps = cc.farthest_point_sample
+
+    def scripted(F, pool, n, seed=None, selected=()):
+        if not selected:
+            return list(range(29)) + [30]  # first pick includes one bad view
+        return [max(pool)][:n]  # backfill always picks a bad view if one is left
+
+    monkeypatch.setattr(cc, "farthest_point_sample", scripted)
+    sf = cc.fit_with_pruning("plumb_bob", dataset(views), list(range(33)), 30)
+    monkeypatch.setattr(cc, "farthest_point_sample", real_fps)
+    assert not bad & set(sf.selected), sf.selected
+
+
+def test_xm_inspect_wrong_image_size_is_a_clean_error(tmp_path, capsys):
+    calib = cio.CalibrationResult("t", W, H, "plumb_bob", K_TRUE, PB_D)
+    p = cio.save_calibration(calib, tmp_path / "c.yaml")
+    img = tmp_path / "small.png"
+    cv2.imwrite(str(img), np.zeros((100, 100, 3), np.uint8))
+    assert cc.main(["inspect", str(p), "--image", str(img)]) == 1
+    assert "Image is 100x100" in capsys.readouterr().err
+
+
+def test_xm_camera_name_cannot_escape_output_dir():
+    for bad in (".", "..", ".hidden", "a/b"):
+        with pytest.raises(cio.ConfigError):
+            cio.load_config(None, {"camera_name": bad})
+
+
+def test_xm_board_held_vertical_is_not_motion(tmp_path, monkeypatch):
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=1, seed=15)
+    c = views[0]
+    seq = iter([c, c[::-1].copy()])  # same board, corner order flipped (as at ~90 degrees of roll)
+    monkeypatch.setattr(cc, "detect_board_fast", lambda *a, **k: next(seq))
+    monkeypatch.setattr(cc, "board_edge_width", lambda *a, **k: 1.0)
+    s = cc.CaptureSession(COLS, ROWS, (W, H), tmp_path / "c", 4.0)
+    frame = np.zeros((H, W, 3), np.uint8)
+    assert not s.process(frame, 0.0)["saved"]  # first sight: waits one frame
+    assert s.process(frame, 1.0)["saved"]  # flipped order is not mistaken for movement
+
+
+def test_xm_fisheye_held_out_pose_is_refined_on_pixels(monkeypatch):
+    K = np.array([[420.0, 0, 640], [0, 420.0, 360], [0, 0, 1]])
+    D = np.array([[0.04], [-0.02], [0.008], [-0.002]])
+    _o, views, _ = synth_views("equidistant", K, D, n=40, seed=3, noise=0.3)
+    ds = dataset(views)
+    fit = cc.fit_model("equidistant", ds, list(range(25)))
+    v_pix, n = cc.validation_rms("equidistant", ds, list(range(25, 40)), fit.K, fit.D)
+    monkeypatch.setattr(cc, "_refine_pose_pixels", lambda m, o, c, K_, D_, r, t: (r, t))
+    v_norm, _ = cc.validation_rms("equidistant", ds, list(range(25, 40)), fit.K, fit.D)
+    assert n == 15 and v_pix <= v_norm + 1e-9
 
 
 # --------------------------------------------------------------------------- extras

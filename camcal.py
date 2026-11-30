@@ -316,8 +316,9 @@ def suggest_board_size(
     picks = sorted({int(round(x)) for x in np.linspace(0, total - 1, n_frames)})
     hits: collections.Counter = collections.Counter()
     t0 = time.monotonic()
+    frames = source.read_frames(picks)
     for idx in picks:
-        img = source.read_frame(idx)
+        img = frames.get(idx)
         if img is None:
             continue
         gray = _to_gray(img)
@@ -585,11 +586,14 @@ def fit_model(model: str, ds: Dataset, positions: Sequence[int]) -> Fit:
     tmp = _make_fit(model, ds, used, solved, ill, notes)
     thr = max(OUTLIER_MIN_PX, OUTLIER_MEDIAN_MULT * float(np.median(tmp.per_image)))
     cap = max(1, int(math.floor(OUTLIER_MAX_DROP_FRAC * len(used))))
+    cap = min(cap, max(0, len(used) - MIN_TRAIN))
     worst = [j for j in np.argsort(-tmp.per_image) if tmp.per_image[j] > thr][:cap]
+    if not worst:
+        tmp.notes.append("solved without the fisheye conditioning check")
+        return tmp
     for j in sorted(worst, reverse=True):
         ill.append(used.pop(int(j)))
-    if worst:
-        notes.append(f"CHECK_COND failed; dropped {len(worst)} high-error view(s)")
+    notes.append(f"CHECK_COND failed; dropped {len(worst)} high-error view(s)")
     try:
         return _make_fit(model, ds, used, _solve(model, ds, used, check_cond=True), ill, notes)
     except cv2.error:
@@ -610,10 +614,11 @@ def occupied_cells(ds: Dataset, positions: Sequence[int]) -> np.ndarray:
     return cell_frame_counts([ds.corners(i) for i in positions], W, H) > 0
 
 
-def fit_with_pruning(model: str, ds: Dataset, pool: Sequence[int], max_frames: int) -> SelectedFit:
+def fit_with_pruning(model: str, ds: Dataset, pool: Sequence[int], max_frames: int,
+                     seed: Optional[int] = None) -> SelectedFit:
     """FPS-select up to max_frames views, solve, gently prune outliers, backfill (R7)."""
     pool = list(pool)
-    sel = farthest_point_sample(ds.F, pool, max_frames, seed=ds.sharpest(pool))
+    sel = farthest_point_sample(ds.F, pool, max_frames, seed=ds.sharpest(pool) if seed is None else seed)
     fit = fit_model(model, ds, sel)
     pruned = list(fit.ill_conditioned)
     sel = list(fit.used)
@@ -639,6 +644,8 @@ def fit_with_pruning(model: str, ds: Dataset, pool: Sequence[int], max_frames: i
             dropped += 1
         if dropped == 0:
             break
+        if _pass == OUTLIER_MAX_PASSES - 1:
+            break  # no backfill after the last check, so every frame kept has been checked
         taken = set(sel) | set(pruned)
         remaining = [p for p in pool if p not in taken]
         need = max_frames - len(sel)
@@ -656,12 +663,50 @@ def fit_with_pruning(model: str, ds: Dataset, pool: Sequence[int], max_frames: i
     return SelectedFit(fit, sel, pruned, describe_sparse(lost_mask) if lost_mask.any() else None)
 
 
+def _refine_pose_pixels(model: str, obj: np.ndarray, corners: np.ndarray, K: np.ndarray, D: np.ndarray,
+                        r: np.ndarray, t: np.ndarray, iters: int = 20) -> Tuple[np.ndarray, np.ndarray]:
+    """Levenberg-Marquardt on pixel reprojection error (what validation measures), numeric Jacobian."""
+    x = np.concatenate([np.asarray(r, np.float64).ravel(), np.asarray(t, np.float64).ravel()])
+
+    def resid(v: np.ndarray) -> np.ndarray:
+        return (project_points(model, obj, v[:3], v[3:], K, D) - corners).ravel()
+
+    e = resid(x)
+    cost = float(e @ e)
+    lam = 1e-3
+    for _ in range(iters):
+        J = np.empty((e.size, 6))
+        for k in range(6):
+            h = 1e-6 * max(1.0, abs(x[k]))
+            xp = x.copy()
+            xp[k] += h
+            J[:, k] = (resid(xp) - e) / h
+        A, g = J.T @ J, J.T @ e
+        improved = False
+        while lam < 1e8:
+            try:
+                dx = -np.linalg.solve(A + lam * np.diag(np.diag(A) + 1e-12), g)
+            except np.linalg.LinAlgError:
+                break
+            en = resid(x + dx)
+            cn = float(en @ en)
+            if math.isfinite(cn) and cn < cost:
+                x, e, cost, improved = x + dx, en, cn, True
+                lam = max(lam / 10.0, 1e-9)
+                break
+            lam *= 10.0
+        if not improved or float(np.linalg.norm(dx)) < 1e-10:
+            break
+    return x[:3].reshape(3, 1), x[3:].reshape(3, 1)
+
+
 def solve_pose(model: str, ds: Dataset, corners: np.ndarray, K: np.ndarray, D: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """Board pose for a held-out frame with K, D fixed (IPPE + Levenberg-Marquardt refinement)."""
+    """Board pose for a held-out frame with K, D fixed (IPPE start, then refined on pixel error)."""
     obj = ds.obj
     try:
         if model == "equidistant":
-            und = cv2.fisheye.undistortPoints(corners.reshape(1, -1, 2).astype(np.float64), K, D).reshape(-1, 2)
+            calib = CalibrationResult("v", ds.image_size[0], ds.image_size[1], model, K, D.reshape(4, 1))
+            und = cio.undistort_normalized(corners, calib)  # tight convergence criteria
             if not np.all(np.isfinite(und)):
                 return None
             I, z = np.eye(3), np.zeros((1, 5))
@@ -669,6 +714,7 @@ def solve_pose(model: str, ds: Dataset, corners: np.ndarray, K: np.ndarray, D: n
             if not ok:
                 return None
             r, t = cv2.solvePnPRefineLM(obj, und, I, z, r, t)
+            r, t = _refine_pose_pixels(model, obj, corners.astype(np.float64), K, D, r, t)
         else:
             ok, r, t = cv2.solvePnP(obj, corners.astype(np.float64), K, D, flags=cv2.SOLVEPNP_IPPE)
             if not ok:
@@ -748,13 +794,19 @@ def split_train_val(pool: Sequence[int], timestamps: Sequence[Optional[float]], 
                 continue
             pick = lambda m: [pool[i] for i in np.nonzero(m)[0]]  # noqa: E731
             return Split(pick(tmask), pick(vmask), pick(gmask), "time", None)
-        return Split(pool, [], [], "none", "could not hold out enough frames without overlapping the training frames")
+        note = ("the recording is too short to hold out whole 2-second chunks, so a random 20% was held out; "
+                "neighbouring frames look alike, so the held-out RMS may be slightly optimistic")
+        return _random_split(pool, need_val, note)
+    return _random_split(pool, need_val, "frames have no time order, so a random 20% was held out")
+
+
+def _random_split(pool: List[int], need_val: int, note: str) -> Split:
     rng = np.random.default_rng(SEED)
-    perm = rng.permutation(n)
-    nv = max(need_val, int(round(RANDOM_VAL_FRAC * n)))
+    perm = rng.permutation(len(pool))
+    nv = max(need_val, int(round(RANDOM_VAL_FRAC * len(pool))))
     val = sorted(pool[i] for i in perm[:nv])
     train = sorted(pool[i] for i in perm[nv:])
-    return Split(train, val, [], "random", "frames have no time order, so a random 20% was held out")
+    return Split(train, val, [], "random", note)
 
 
 # --------------------------------------------------------------------------- calibration pipeline
@@ -932,8 +984,8 @@ def run_calibration(
     b, a = cfg["board"], cfg["advanced"]
     cols, rows = b["cols"], b["rows"]
     source = cio.FrameSource(source_path, a["frame_stride"])
-    run_dir = _make_run_dir(cfg["output_dir"], cfg["camera_name"])
     dets, counts, image_size, cache_hit, cache_info = load_or_detect(cfg, source, use_cache, progress)
+    run_dir = _make_run_dir(cfg["output_dir"], cfg["camera_name"])
     _save_cache(run_dir / cio.CACHE_FILE, dets, counts, image_size, cache_info["cache_key"], source)
     W, H = image_size
 
@@ -975,7 +1027,13 @@ def run_calibration(
         final_pool = [p for p in sharp if p not in set(winner.sf.pruned)]
         _info("Final fit on all sharp boards...")
         try:
-            final = fit_with_pruning(model, ds, final_pool, max_frames)
+            refit = fit_with_pruning(model, ds, final_pool, max_frames)
+            bad = sanity_problems(refit.fit.K, refit.fit.D, W, H)
+            if bad and not sanity_problems(winner.sf.fit.K, winner.sf.fit.D, W, H):
+                final_note = ("The final refit was not believable (" + "; ".join(bad) + "); "
+                              "saved the validated training fit instead.")
+            else:
+                final = refit
         except (cv2.error, np.linalg.LinAlgError, CalibrationFailed) as e:
             final_note = f"The final refit failed ({type(e).__name__}); saved the validated training fit instead."
     fit = final.fit
@@ -990,8 +1048,8 @@ def run_calibration(
     stability = None
     if split.val and final is not winner.sf:
         K1, K2 = winner.sf.fit.K, fit.K
-        dfx = abs(K1[0, 0] - K2[0, 0]) / K2[0, 0]
-        dfy = abs(K1[1, 1] - K2[1, 1]) / K2[1, 1]
+        dfx = abs(K1[0, 0] - K2[0, 0]) / max(abs(K2[0, 0]), 1e-9)
+        dfy = abs(K1[1, 1] - K2[1, 1]) / max(abs(K2[1, 1]), 1e-9)
         dcx, dcy = abs(K1[0, 2] - K2[0, 2]), abs(K1[1, 2] - K2[1, 2])
         stability = {"dfx": dfx, "dfy": dfy, "dcx": dcx, "dcy": dcy,
                      "stable": bool(max(dfx, dfy) <= STABILITY_F_FRAC and max(dcx, dcy) <= STABILITY_C_PX)}
@@ -1075,13 +1133,14 @@ def run_calibration(
     if stability is not None:
         sg = "GOOD" if stability["stable"] else "WARNING"
         lines.append(
-            f"Stability     fx changed {100 * stability['dfx']:.1f}%, cx {stability['dcx']:.1f} px between fits -> {sg}"
+            f"Stability     focal length changed {100 * max(stability['dfx'], stability['dfy']):.1f}%, principal point "
+            f"{max(stability['dcx'], stability['dcy']):.1f} px between fits -> {sg}"
         )
         if not stability["stable"]:
             lines.append("  ! Unstable: capture more varied views.")
             fixes.append("capture more varied views")
-    if winner.sf.coverage_lost:
-        warnings.append(f"Outlier pruning removed every view in {winner.sf.coverage_lost}.")
+    for lost in dict.fromkeys(x for x in (winner.sf.coverage_lost, final.coverage_lost) if x):
+        warnings.append(f"Outlier pruning removed every view in {lost}.")
     if final_problems:
         warnings.append("Sanity check: " + "; ".join(final_problems) + ".")
     if read and found / read < LOW_DETECTION_FRAC:
@@ -1099,7 +1158,7 @@ def run_calibration(
         warnings.append(final_note)
     if b["square_size_m"] is None:
         warnings.append("No square size given: K and D are unaffected; board poses are in square units.")
-    for n in winner.sf.fit.notes + fit.notes:
+    for n in dict.fromkeys(winner.sf.fit.notes + fit.notes):
         warnings.append("Fisheye solver: " + n + ".")
     if warnings:
         lines.append("")
@@ -1226,8 +1285,8 @@ def run_sweep(cfg: Dict[str, Any], source_path: os.PathLike, use_cache: bool = T
     """Validation RMS vs number of frames. Diagnostic only: never writes a calibration file."""
     b, a = cfg["board"], cfg["advanced"]
     source = cio.FrameSource(source_path, a["frame_stride"])
-    run_dir = _make_run_dir(cfg["output_dir"], cfg["camera_name"], "_sweep")
     dets, counts, image_size, _hit, info = load_or_detect(cfg, source, use_cache, progress)
+    run_dir = _make_run_dir(cfg["output_dir"], cfg["camera_name"], "_sweep")
     _save_cache(run_dir / cio.CACHE_FILE, dets, counts, image_size, info["cache_key"], source)
     max_edge = a["max_edge_width_px"]
     sharp = [i for i, d in enumerate(dets) if max_edge is None or d.edge_width is None or d.edge_width <= max_edge]
@@ -1249,10 +1308,9 @@ def run_sweep(cfg: Dict[str, Any], source_path: os.PathLike, use_cache: bool = T
     for n in ns:
         tr, va = [], []
         for s in seeds:
-            sel = farthest_point_sample(ds.F, split.train, n, seed=s)
             try:
-                f = fit_model(model, ds, sel)
-            except (cv2.error, CalibrationFailed):
+                f = fit_with_pruning(model, ds, split.train, n, seed=s).fit
+            except (cv2.error, np.linalg.LinAlgError, CalibrationFailed):
                 continue
             v, _ = validation_rms(model, ds, split.val, f.K, f.D)
             if v is not None:
@@ -1518,7 +1576,9 @@ class CaptureSession:
         self.ever_seen = True
         motion = None
         if self.prev is not None:
-            motion = float(np.mean(np.linalg.norm(corners - self.prev, axis=1)))
+            # corner order can flip when the board is held near vertical; compare both orders
+            motion = float(min(np.mean(np.linalg.norm(corners - self.prev, axis=1)),
+                               np.mean(np.linalg.norm(corners[::-1] - self.prev, axis=1))))
         self.prev = corners
         edge = board_edge_width(gray, self.cols, self.rows, corners)
         feat = pose_features(corners, self.cols, self.rows, self.W, self.H)
