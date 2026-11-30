@@ -1,0 +1,32 @@
+camera_name: macbook_builtin
+image_width: 1280
+image_height: 720
+distortion_model: plumb_bob
+camera_matrix:
+    rows: 3
+    cols: 3
+    data:
+       -  [712.1312745486454, 0.0, 654.9378461062258]
+       -  [0.0, 712.7506942235817, 360.3925896405361]
+       -  [0.0, 0.0, 1.0]
+distortion_coefficients:
+    rows: 1
+    cols: 5
+    data: [-0.04266190025345705, 0.004364142622084821, -0.000796881366288202, 
+              0.0059397299643207755, 0.002006904040316633]
+rectification_matrix:
+    rows: 3
+    cols: 3
+    data:
+       -  [1.0, 0.0, 0.0]
+       -  [0.0, 1.0, 0.0]
+       -  [0.0, 0.0, 1.0]
+projection_matrix:
+    rows: 3
+    cols: 4
+    data:
+       -  [712.1312745486454, 0.0, 654.9378461062258, 0.0]
+       -  [0.0, 712.7506942235817, 360.3925896405361, 0.0]
+       -  [0.0, 0.0, 1.0, 0.0]
+reprojectionError: 0.9079792855694135
+images_used: 1223

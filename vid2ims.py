@@ -3,7 +3,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
 
-video_path = './video/1753451742.9740436.avi'
+video_path = './video/1793996228.36232.avi'
 output_dir = './images'
 os.makedirs(output_dir, exist_ok=True)
 
