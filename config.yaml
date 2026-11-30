@@ -1,0 +1,25 @@
+# camcal settings. Any command-line flag overrides what is written here.
+# Only the board size really matters; everything else has a working default.
+
+camera_name: "macbook_builtin"   # names the output folder: calib_out/<camera_name>/
+model: "auto"                    # auto | plumb_bob | rational_polynomial | equidistant (fisheye)
+output_dir: "./calib_out"
+
+board:
+  cols: 10              # INNER corners across (squares across minus 1)
+  rows: 7               # INNER corners down   (squares down minus 1)
+  square_size_m: null   # optional: one square's edge in meters, e.g. 0.024.
+                        # Only needed for real-world distances; K and D do not depend on it.
+
+# Advanced settings: uncomment "advanced:" and any line you want to change.
+# advanced:
+#   detector: classic          # classic | sb
+#   frame_stride: null         # video: analyse every Nth frame (null = about 8 frames per second)
+#   max_edge_width_px: 4.0     # reject boards blurrier than this; null turns the check off
+#   max_frames: 60             # most views used in one fit (picked for variety)
+#   workers: null              # detection threads (null = CPU count, max 8)
+#   yaml_matrix_format: flat   # flat (ROS standard) | nested
+#   strict_ros: false          # true = write only the 8 ROS camera_info keys
+#   record_device: 0           # camera number for capture and record
+#   record_width: 1280
+#   record_height: 720

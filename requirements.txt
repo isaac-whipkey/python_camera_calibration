@@ -1,0 +1,8 @@
+# Install ONE OpenCV package: opencv-python (or opencv-contrib-python), never both.
+# Avoid opencv-python-headless: capture and record need a preview window.
+opencv-python>=4.8
+numpy>=1.22
+pyyaml>=6.0
+matplotlib>=3.5
+tqdm>=4.60        # optional: progress bars
+pytest>=7.0       # only for running the tests
