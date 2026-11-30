@@ -1,0 +1,1942 @@
+#!/usr/bin/env python3
+"""camcal - camera calibration in one command.
+
+Everyday use (only the board's inner-corner count is required):
+
+    python camcal.py capture --board 10x7            # guided capture, then calibrates
+    python camcal.py calibrate video.avi --board 10x7
+    python camcal.py inspect                         # show the latest calibration
+
+Also: `record` (plain video), `board` (printable checkerboard), `sweep` (advanced).
+Run `python camcal.py <command> --help` for details. See README.md for the full guide.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import dataclasses
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+import calib_io as cio
+from calib_io import (
+    CAMCAL_VERSION,
+    CalibrationFailed,
+    CalibrationResult,
+    CamcalError,
+    ConfigError,
+    InputError,
+)
+
+# --------------------------------------------------------------------------- constants
+# These are deliberately not config keys: they are tuned defaults, not user choices.
+VAL_CHUNK_S = 2.0  # time-chunk length for the held-out split
+VAL_EVERY = 5  # hold out every 5th chunk (~20%)
+VAL_OFFSETS = (2, 3, 1, 4, 0)  # which chunk in each group of 5 to try first (avoid start/end)
+VAL_GUARD_S = 0.5  # drop training frames this close to a held-out frame
+MIN_FRAMES_FOR_VALIDATION = 25
+MIN_TRAIN = 10
+MIN_BOARDS = 10
+RANDOM_VAL_FRAC = 0.20
+OUTLIER_MIN_PX = 1.0
+OUTLIER_MEDIAN_MULT = 3.0
+OUTLIER_MAX_DROP_FRAC = 0.10
+OUTLIER_MAX_PASSES = 2
+CHECK_COND_MAX_RETRIES = 10
+AUTO_FISHEYE_GAIN = 0.95  # equidistant must be at least 5% better to beat plumb_bob
+SANITY_ASPECT = (0.95, 1.05)
+SANITY_PP_FRAC = 0.10
+STABILITY_F_FRAC = 0.005
+STABILITY_C_PX = 5.0
+GRID_COLS, GRID_ROWS = 8, 6
+COVERAGE_MIN_FRAMES = 3
+TILT_DEG = 25.0
+RMS_GOOD, RMS_OK = 0.5, 1.0
+COV_GOOD, COV_OK = 0.80, 0.60
+TILT_GOOD, TILT_OK = 0.50, 0.20
+LOW_DETECTION_FRAC = 0.05
+SWEEP_STEP = 5
+SWEEP_TRIALS = 3
+SEED = 42
+
+# guided capture
+CAPTURE_GOAL = 40  # views needed before auto-finish (plus coverage + tilt goals)
+CAPTURE_MAX = 80
+CAPTURE_MIN = 15
+CAPTURE_NOVELTY = 0.10  # pose-feature distance a new view must have from every saved one
+CAPTURE_STILL_PX = 2.0  # mean corner motion per frame below which the board counts as still
+CAPTURE_MIN_GAP_S = 0.3
+LIVE_DETECT_WIDTH = 800
+
+CLASSIC_FLAGS = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
+SB_FLAGS = cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_ACCURACY
+SUBPIX_CRITERIA = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 1e-4)
+CALIB_CRITERIA = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 100, 1e-10)
+
+# colours (reference data-viz palette); BGR versions for OpenCV drawing
+C_BLUE, C_ORANGE, C_RED, C_GREEN = "#257de0", "#f47230", "#ec4647", "#008a17"
+C_TEXT, C_TEXT2 = "#191919", "#666666"
+BGR_GREEN, BGR_YELLOW, BGR_RED, BGR_BLUE = (23, 138, 0), (0, 166, 242), (71, 70, 236), (224, 125, 37)
+BGR_WHITE, BGR_BLACK = (255, 255, 255), (0, 0, 0)
+
+
+# --------------------------------------------------------------------------- small utilities
+def _err(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def _info(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+class _Progress:
+    """tqdm when installed, otherwise a quiet line every ~10%."""
+
+    def __init__(self, total: Optional[int], desc: str, enabled: bool = True):
+        self.n = 0
+        self.total = total
+        self.desc = desc
+        self.enabled = enabled
+        self._bar = None
+        self._next = 0.1
+        if enabled:
+            try:
+                from tqdm import tqdm  # type: ignore
+
+                self._bar = tqdm(total=total, desc=desc, unit="frame", leave=False, file=sys.stderr)
+            except ImportError:
+                _info(f"{desc}...")
+
+    def update(self, k: int = 1) -> None:
+        self.n += k
+        if self._bar is not None:
+            self._bar.update(k)
+        elif self.enabled and self.total:
+            if self.n / self.total >= self._next:
+                _info(f"  {self.desc}: {int(100 * self.n / self.total)}%")
+                self._next += 0.1
+
+    def close(self) -> None:
+        if self._bar is not None:
+            self._bar.close()
+
+
+def _ordinal(n: int) -> str:
+    if n == 1:
+        return "every"
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"every {n}{suffix}"
+
+
+def default_workers() -> int:
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+# --------------------------------------------------------------------------- detection
+@dataclasses.dataclass
+class Detection:
+    index: int  # frame position in the source
+    frame_id: str
+    timestamp: Optional[float]
+    corners: np.ndarray  # (P, 2) float64, canonical order (first row points right)
+    edge_width: Optional[float]  # board edge blur in px (lower is sharper); None if unknown
+
+
+def make_object_points(cols: int, rows: int, square: float = 1.0) -> np.ndarray:
+    """Board corner positions (P, 3) float64, row by row, in the board's own units."""
+    obj = np.zeros((rows * cols, 3), np.float64)
+    obj[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2) * float(square)
+    return obj
+
+
+def shortest_edge_px(c: np.ndarray, cols: int, rows: int) -> float:
+    """Shortest distance between neighbouring corners (tilted boards have short squares)."""
+    g = np.asarray(c, dtype=np.float64).reshape(rows, cols, 2)
+    dx = np.linalg.norm(np.diff(g, axis=1), axis=2).ravel()
+    dy = np.linalg.norm(np.diff(g, axis=0), axis=2).ravel()
+    return float(np.min(np.concatenate([dx, dy])))
+
+
+def subpix_window(edge_px: float) -> int:
+    """Half-window for cornerSubPix: a third of the SHORTEST square edge, clamped to 2..11 px.
+
+    Using the median edge instead lets the window reach the next corner on tilted boards;
+    on the reference video that raised held-out error from 0.67 to 1.30 px.
+    """
+    return int(max(2, min(11, math.floor(edge_px / 3.0))))
+
+
+def canonicalize_corners(c: np.ndarray, cols: int) -> np.ndarray:
+    """Reverse the corner order if the first row points left, so features never flip sign."""
+    v = c[cols - 1] - c[0]
+    if abs(math.atan2(float(v[1]), float(v[0]))) > math.pi / 2:
+        return c[::-1].copy()
+    return c
+
+
+def detect_board(gray: np.ndarray, cols: int, rows: int, detector: str = "classic") -> Optional[np.ndarray]:
+    """Find the board's inner corners (P,2) float64, or None."""
+    pattern = (cols, rows)
+    if detector == "sb":
+        ok, c = cv2.findChessboardCornersSB(gray, pattern, SB_FLAGS)
+        if not ok or c is None:
+            return None
+        c = c.reshape(-1, 2).astype(np.float64)  # SB corners are already sub-pixel
+    else:
+        ok, c = cv2.findChessboardCorners(gray, pattern, CLASSIC_FLAGS)
+        if not ok or c is None:
+            # Retry on a downscaled copy (finds ~3% more boards, and every view `capture` saved).
+            return detect_board_fast(gray, cols, rows) if gray.shape[1] > LIVE_DETECT_WIDTH else None
+        win = subpix_window(shortest_edge_px(c.reshape(-1, 2), cols, rows))
+        c = cv2.cornerSubPix(gray, c.astype(np.float32), (win, win), (-1, -1), SUBPIX_CRITERIA)
+        c = c.reshape(-1, 2).astype(np.float64)
+    return canonicalize_corners(c, cols)
+
+
+def detect_board_fast(gray: np.ndarray, cols: int, rows: int, max_width: int = LIVE_DETECT_WIDTH) -> Optional[np.ndarray]:
+    """Live-preview detector: find on a downscaled image, refine on the full image."""
+    h, w = gray.shape[:2]
+    s = min(1.0, max_width / float(w))
+    small = cv2.resize(gray, (int(round(w * s)), int(round(h * s))), interpolation=cv2.INTER_AREA) if s < 1 else gray
+    ok, c = cv2.findChessboardCorners(small, (cols, rows), CLASSIC_FLAGS)
+    if not ok or c is None:
+        return None
+    c = (c.reshape(-1, 2).astype(np.float64) + 0.5) / s - 0.5
+    win = subpix_window(shortest_edge_px(c, cols, rows))
+    c = cv2.cornerSubPix(gray, c.reshape(-1, 1, 2).astype(np.float32), (win, win), (-1, -1), SUBPIX_CRITERIA)
+    return canonicalize_corners(c.reshape(-1, 2).astype(np.float64), cols)
+
+
+def board_edge_width(gray: np.ndarray, cols: int, rows: int, corners: np.ndarray) -> Optional[float]:
+    """Mean black-to-white edge width in px from cv2.estimateChessboardSharpness (lower = sharper)."""
+    try:
+        res = cv2.estimateChessboardSharpness(gray, (cols, rows), corners.reshape(-1, 1, 2).astype(np.float32))
+        v = float(res[0][0])
+    except (cv2.error, TypeError, IndexError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def _to_gray(img: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+
+
+def detect_all_frames(
+    source: cio.FrameSource,
+    cols: int,
+    rows: int,
+    detector: str = "classic",
+    workers: Optional[int] = None,
+    progress: bool = True,
+) -> Tuple[List[Detection], Dict[str, Any], Tuple[int, int]]:
+    """Detect the board in every (strided) frame once, in parallel, with bounded memory."""
+    workers = int(workers or default_workers())
+    counts = {"frames_read": 0, "board_found": 0, "sharpness_failed": 0}
+    image_size: Optional[Tuple[int, int]] = None
+    dets: List[Detection] = []
+
+    def work(frame: cio.Frame) -> Optional[Detection]:
+        gray = _to_gray(frame.image)
+        c = detect_board(gray, cols, rows, detector)
+        if c is None:
+            return None
+        return Detection(frame.index, frame.frame_id, frame.timestamp, c, board_edge_width(gray, cols, rows, c))
+
+    def collect(d: Optional[Detection]) -> None:
+        if d is not None:
+            dets.append(d)
+
+    prev_threads = cv2.getNumThreads()
+    if workers > 1:
+        cv2.setNumThreads(1)  # one OpenCV thread per worker; avoids oversubscription
+    bar = _Progress(source.estimated_reads, "Finding the board", progress)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            pending: collections.deque = collections.deque()
+            for frame in source:
+                h, w = frame.image.shape[:2]
+                if image_size is None:
+                    image_size = (w, h)
+                elif (w, h) != image_size:
+                    raise InputError(
+                        f"Image size changed: {frame.frame_id} is {w}x{h} but earlier frames are "
+                        f"{image_size[0]}x{image_size[1]}. Calibrate one camera at one resolution at a time."
+                    )
+                counts["frames_read"] += 1
+                pending.append(ex.submit(work, frame))
+                while len(pending) >= 4 * workers:
+                    collect(pending.popleft().result())
+                bar.update()
+            while pending:
+                collect(pending.popleft().result())
+    finally:
+        bar.close()
+        cv2.setNumThreads(prev_threads)
+    dets.sort(key=lambda d: d.index)
+    counts["board_found"] = len(dets)
+    counts["sharpness_failed"] = sum(1 for d in dets if d.edge_width is None)
+    counts["unreadable"] = source.unreadable
+    if image_size is None:
+        raise InputError(f"No readable frames in {source.describe()}.")
+    return dets, counts, image_size
+
+
+COMMON_BOARD_SIZES = [
+    (9, 6), (10, 7), (8, 6), (7, 5), (11, 8), (7, 6), (8, 5), (6, 4), (9, 7), (12, 9),
+    (13, 9), (11, 7), (6, 5), (5, 4), (7, 4), (8, 7), (10, 6), (12, 8), (5, 3), (4, 3),
+]
+
+
+def suggest_board_size(
+    source: cio.FrameSource, exclude: Tuple[int, int], n_frames: int = 10, budget_s: float = 45.0
+) -> Optional[Tuple[int, int]]:
+    """Try common inner-corner counts on a few frames; return the one that clearly matches."""
+    sizes = list(COMMON_BOARD_SIZES)
+    for c in range(3, 16):
+        for r in range(3, min(c, 12) + 1):
+            if (c, r) not in sizes:
+                sizes.append((c, r))
+    ex = {exclude, (exclude[1], exclude[0])}
+    sizes = [s for s in sizes if s not in ex]
+    total = source.total or 0
+    if total <= 0:
+        return None
+    picks = sorted({int(round(x)) for x in np.linspace(0, total - 1, n_frames)})
+    hits: collections.Counter = collections.Counter()
+    t0 = time.monotonic()
+    for idx in picks:
+        img = source.read_frame(idx)
+        if img is None:
+            continue
+        gray = _to_gray(img)
+        s = min(1.0, 640.0 / gray.shape[1])
+        if s < 1:
+            gray = cv2.resize(gray, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        for size in sizes:
+            ok, _ = cv2.findChessboardCorners(gray, size, CLASSIC_FLAGS)
+            if ok:
+                hits[size] += 1
+        if time.monotonic() - t0 > budget_s:
+            break
+    if not hits:
+        return None
+    ranked = hits.most_common(2)
+    best, n_best = ranked[0]
+    n_second = ranked[1][1] if len(ranked) > 1 else 0
+    if n_best >= 2 and n_best >= 2 * n_second:
+        return best
+    return None
+
+
+# --------------------------------------------------------------------------- pose features, FPS, coverage
+def pose_features(corners: np.ndarray, cols: int, rows: int, W: int, H: int) -> np.ndarray:
+    """7-D descriptor at fixed scales: position, log size, two tilt ratios, roll as (cos 2t, sin 2t)."""
+    c = np.asarray(corners, dtype=np.float64)
+    tl, tr, bl, br = c[0], c[cols - 1], c[(rows - 1) * cols], c[-1]
+    eps = 1e-6
+    Lt = max(float(np.linalg.norm(tr - tl)), eps)
+    Lb = max(float(np.linalg.norm(br - bl)), eps)
+    Ll = max(float(np.linalg.norm(bl - tl)), eps)
+    Lr = max(float(np.linalg.norm(br - tr)), eps)
+    u, v = c.mean(axis=0)
+    scale = math.sqrt(0.25 * (Lt + Lb) * (Ll + Lr)) / math.sqrt(W * H)
+    th = math.atan2(float(tr[1] - tl[1]), float(tr[0] - tl[0]))
+    return np.array(
+        [u / W, v / H, math.log(max(scale, eps)), math.log(Lt / Lb), math.log(Ll / Lr),
+         0.5 * math.cos(2 * th), 0.5 * math.sin(2 * th)],
+        dtype=np.float64,
+    )
+
+
+def farthest_point_sample(
+    F: np.ndarray, pool: Sequence[int], n: int, seed: Optional[int] = None, selected: Sequence[int] = ()
+) -> List[int]:
+    """Greedy farthest-point sampling over rows of F restricted to `pool`.
+
+    With `selected`, picks `n` new items far from those (used for backfilling).
+    """
+    pool = list(pool)
+    if n <= 0 or not pool:
+        return []
+    P = F[pool]
+    chosen: List[int] = []
+    if selected:
+        S = F[list(selected)]
+        dmin = np.min(np.linalg.norm(P[:, None, :] - S[None, :, :], axis=2), axis=1)
+    else:
+        j = pool.index(seed) if seed in pool else 0
+        chosen.append(pool[j])
+        dmin = np.linalg.norm(P - P[j], axis=1)
+        dmin[j] = -1.0
+    while len(chosen) < n:
+        j = int(np.argmax(dmin))
+        if dmin[j] < 0:
+            break
+        chosen.append(pool[j])
+        dmin = np.minimum(dmin, np.linalg.norm(P - P[j], axis=1))
+        dmin[j] = -1.0
+    return chosen
+
+
+def cell_frame_counts(corner_sets: Sequence[np.ndarray], W: int, H: int) -> np.ndarray:
+    """(GRID_ROWS, GRID_COLS) number of frames that put at least one corner in each cell."""
+    counts = np.zeros((GRID_ROWS, GRID_COLS), np.int64)
+    for c in corner_sets:
+        gx = np.clip((c[:, 0] / W * GRID_COLS).astype(int), 0, GRID_COLS - 1)
+        gy = np.clip((c[:, 1] / H * GRID_ROWS).astype(int), 0, GRID_ROWS - 1)
+        hit = np.zeros_like(counts, dtype=bool)
+        hit[gy, gx] = True
+        counts += hit
+    return counts
+
+
+def _cell_region(r: int, c: int) -> str:
+    v = "top" if r < GRID_ROWS / 3 else ("bottom" if r >= 2 * GRID_ROWS / 3 else "middle")
+    h = "left" if c < 3 else ("right" if c >= GRID_COLS - 3 else "center")
+    if v == "middle" and h == "center":
+        return "center"
+    if v == "middle":
+        return f"{h} side"
+    return f"{v}-{h}"
+
+
+_EDGE_REGIONS = {
+    "top edge": {"top-left", "top-center", "top-right"},
+    "bottom edge": {"bottom-left", "bottom-center", "bottom-right"},
+    "left edge": {"top-left", "left side", "bottom-left"},
+    "right edge": {"top-right", "right side", "bottom-right"},
+}
+
+
+def describe_sparse(sparse: np.ndarray) -> Optional[str]:
+    """Plain English for under-covered grid cells, e.g. 'the top-left and the top-right of the image'."""
+    if not sparse.any():
+        return None
+    if sparse.mean() > 0.5:
+        return "most of the image"
+    names: List[str] = []
+    implied: set = set()
+    edges = [
+        ("top edge", (0, slice(None))),
+        ("bottom edge", (GRID_ROWS - 1, slice(None))),
+        ("left edge", (slice(None), 0)),
+        ("right edge", (slice(None), GRID_COLS - 1)),
+    ]
+    for name, sl in edges:
+        if sparse[sl].mean() >= 0.75:
+            names.append(name)
+            implied |= _EDGE_REGIONS[name]
+    order = ["top-left", "top-center", "top-right", "left side", "center", "right side",
+             "bottom-left", "bottom-center", "bottom-right"]
+    regions = {_cell_region(int(r), int(c)) for r, c in zip(*np.nonzero(sparse))}
+    names += [o for o in order if o in regions and o not in implied]
+    if len(names) > 3:
+        names = names[:3] + [f"{len(names) - 3} other area{'s' if len(names) > 4 else ''}"]
+    names = [f"the {n}" if not n[0].isdigit() else n for n in names]
+    text = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    return text + " of the image"
+
+
+def view_angles(rvecs: Sequence[np.ndarray], tvecs: Sequence[np.ndarray], board_center: np.ndarray) -> np.ndarray:
+    """Degrees between each board's normal and the line of sight to its center."""
+    out = []
+    for r, t in zip(rvecs, tvecs):
+        R, _ = cv2.Rodrigues(np.asarray(r, dtype=np.float64).reshape(3, 1))
+        c = R @ board_center + np.asarray(t, dtype=np.float64).reshape(3)
+        n = R[:, 2]
+        denom = float(np.linalg.norm(c)) or 1e-12
+        out.append(math.degrees(math.acos(min(1.0, abs(float(n @ c)) / denom))))
+    return np.asarray(out)
+
+
+# --------------------------------------------------------------------------- solvers
+@dataclasses.dataclass
+class Fit:
+    model: str
+    K: np.ndarray
+    D: np.ndarray
+    rvecs: List[np.ndarray]
+    tvecs: List[np.ndarray]
+    rms: float  # exact global RMS over all corners: sqrt(mean(|u - u_hat|^2))
+    opencv_rms: float  # what OpenCV returned (should match rms)
+    per_image: np.ndarray  # per-frame RMS, aligned with `used`
+    used: List[int]  # dataset positions in the solve
+    ill_conditioned: List[int]  # positions removed by fisheye CHECK_COND recovery
+    notes: List[str]
+
+
+class Dataset:
+    """Detections plus everything the solvers need, addressed by integer position."""
+
+    def __init__(self, dets: List[Detection], cols: int, rows: int, square: Optional[float], image_size: Tuple[int, int]):
+        self.dets = dets
+        self.cols, self.rows = cols, rows
+        self.square = float(square) if square else 1.0
+        self.image_size = (int(image_size[0]), int(image_size[1]))
+        self.obj = make_object_points(cols, rows, self.square)
+        W, H = self.image_size
+        self.F = (
+            np.stack([pose_features(d.corners, cols, rows, W, H) for d in dets]) if dets else np.zeros((0, 7))
+        )
+        self.edge = np.array([d.edge_width if d.edge_width is not None else np.inf for d in dets], dtype=np.float64)
+
+    def corners(self, i: int) -> np.ndarray:
+        return self.dets[i].corners
+
+    def sharpest(self, pool: Sequence[int]) -> int:
+        pool = list(pool)
+        return pool[int(np.argmin(self.edge[pool]))] if pool else -1
+
+    @property
+    def board_center(self) -> np.ndarray:
+        return np.array([(self.cols - 1) / 2.0 * self.square, (self.rows - 1) / 2.0 * self.square, 0.0])
+
+
+def _cv_fisheye_calibrate(*args: Any, **kwargs: Any) -> Any:
+    """Indirection so tests can simulate OpenCV failures."""
+    return cv2.fisheye.calibrate(*args, **kwargs)
+
+
+def _fisheye_flags(check_cond: bool) -> int:
+    f = cio.get_calib_flag("CALIB_RECOMPUTE_EXTRINSIC") | cio.get_calib_flag("CALIB_FIX_SKEW")
+    if check_cond:
+        f |= cio.get_calib_flag("CALIB_CHECK_COND")
+    return f
+
+
+def _solve(model: str, ds: Dataset, used: Sequence[int], check_cond: bool = True) -> Tuple[float, np.ndarray, np.ndarray, list, list]:
+    n = len(used)
+    if model in ("plumb_bob", "rational_polynomial"):
+        flags = cv2.CALIB_RATIONAL_MODEL if model == "rational_polynomial" else 0
+        op = [ds.obj.astype(np.float32)] * n
+        ip = [ds.corners(i).reshape(-1, 1, 2).astype(np.float32) for i in used]
+        rms, K, D, rv, tv = cv2.calibrateCamera(op, ip, ds.image_size, None, None, flags=flags, criteria=CALIB_CRITERIA)
+        return float(rms), np.asarray(K, np.float64), np.asarray(D, np.float64).reshape(1, -1), list(rv), list(tv)
+    op = [ds.obj.reshape(1, -1, 3).astype(np.float64)] * n
+    ip = [ds.corners(i).reshape(1, -1, 2).astype(np.float64) for i in used]
+    rms, K, D, rv, tv = _cv_fisheye_calibrate(
+        op, ip, ds.image_size, np.zeros((3, 3)), np.zeros((4, 1)),
+        flags=_fisheye_flags(check_cond), criteria=CALIB_CRITERIA,
+    )
+    return float(rms), np.asarray(K, np.float64), np.asarray(D, np.float64).reshape(4, 1), list(rv), list(tv)
+
+
+def project_points(model: str, obj: np.ndarray, rvec: Any, tvec: Any, K: np.ndarray, D: np.ndarray) -> np.ndarray:
+    rvec = np.asarray(rvec, dtype=np.float64).reshape(3, 1)
+    tvec = np.asarray(tvec, dtype=np.float64).reshape(3, 1)
+    if model == "equidistant":
+        p, _ = cv2.fisheye.projectPoints(obj.reshape(1, -1, 3).astype(np.float64), rvec, tvec, K, D)
+    else:
+        p, _ = cv2.projectPoints(obj.astype(np.float64), rvec, tvec, K, D)
+    return np.asarray(p, dtype=np.float64).reshape(-1, 2)
+
+
+def squared_errors(model: str, ds: Dataset, used: Sequence[int], K: np.ndarray, D: np.ndarray, rvecs: list, tvecs: list) -> List[np.ndarray]:
+    out = []
+    for i, r, t in zip(used, rvecs, tvecs):
+        d = project_points(model, ds.obj, r, t, K, D) - ds.corners(i)
+        out.append(np.sum(d * d, axis=1))
+    return out
+
+
+def _make_fit(model: str, ds: Dataset, used: List[int], solved: tuple, ill: List[int], notes: List[str]) -> Fit:
+    ocv_rms, K, D, rv, tv = solved
+    sq = squared_errors(model, ds, used, K, D, rv, tv)
+    per = np.array([math.sqrt(float(np.mean(s))) for s in sq])
+    allsq = np.concatenate(sq) if sq else np.zeros(1)
+    return Fit(model, K, D, rv, tv, math.sqrt(float(np.mean(allsq))), ocv_rms, per, list(used), list(ill), list(notes))
+
+
+def fit_model(model: str, ds: Dataset, positions: Sequence[int]) -> Fit:
+    """One solve. For equidistant, recovers from CALIB_CHECK_COND failures (R8)."""
+    used = list(positions)
+    if len(used) < 3:
+        raise CalibrationFailed(f"Need at least 3 views to solve, have {len(used)}.")
+    if model != "equidistant":
+        return _make_fit(model, ds, used, _solve(model, ds, used), [], [])
+    ill: List[int] = []
+    notes: List[str] = []
+    for _attempt in range(CHECK_COND_MAX_RETRIES + 1):
+        try:
+            return _make_fit(model, ds, used, _solve(model, ds, used, check_cond=True), ill, notes)
+        except cv2.error as e:
+            m = re.search(r"input array (\d+)", str(e))
+            k = int(m.group(1)) if m else -1
+            if 0 <= k < len(used) and len(used) > MIN_TRAIN:
+                bad = used.pop(k)
+                ill.append(bad)
+                notes.append(f"dropped ill-conditioned view {ds.dets[bad].frame_id}")
+                continue
+            break
+    # Fallback: solve without CHECK_COND, prune the worst views, then try CHECK_COND again.
+    solved = _solve(model, ds, used, check_cond=False)
+    tmp = _make_fit(model, ds, used, solved, ill, notes)
+    thr = max(OUTLIER_MIN_PX, OUTLIER_MEDIAN_MULT * float(np.median(tmp.per_image)))
+    cap = max(1, int(math.floor(OUTLIER_MAX_DROP_FRAC * len(used))))
+    worst = [j for j in np.argsort(-tmp.per_image) if tmp.per_image[j] > thr][:cap]
+    for j in sorted(worst, reverse=True):
+        ill.append(used.pop(int(j)))
+    if worst:
+        notes.append(f"CHECK_COND failed; dropped {len(worst)} high-error view(s)")
+    try:
+        return _make_fit(model, ds, used, _solve(model, ds, used, check_cond=True), ill, notes)
+    except cv2.error:
+        notes.append("solved without the fisheye conditioning check")
+        return _make_fit(model, ds, used, _solve(model, ds, used, check_cond=False), ill, notes)
+
+
+@dataclasses.dataclass
+class SelectedFit:
+    fit: Fit
+    selected: List[int]
+    pruned: List[int]
+    coverage_lost: Optional[str]
+
+
+def occupied_cells(ds: Dataset, positions: Sequence[int]) -> np.ndarray:
+    W, H = ds.image_size
+    return cell_frame_counts([ds.corners(i) for i in positions], W, H) > 0
+
+
+def fit_with_pruning(model: str, ds: Dataset, pool: Sequence[int], max_frames: int) -> SelectedFit:
+    """FPS-select up to max_frames views, solve, gently prune outliers, backfill (R7)."""
+    pool = list(pool)
+    sel = farthest_point_sample(ds.F, pool, max_frames, seed=ds.sharpest(pool))
+    fit = fit_model(model, ds, sel)
+    pruned = list(fit.ill_conditioned)
+    sel = list(fit.used)
+    cells_before = occupied_cells(ds, sel)
+    for _pass in range(OUTLIER_MAX_PASSES):
+        cap = max(1, int(math.floor(OUTLIER_MAX_DROP_FRAC * len(sel))))
+        dropped = 0
+        while dropped < cap and len(sel) > MIN_TRAIN:
+            e = fit.per_image
+            thr = max(OUTLIER_MIN_PX, OUTLIER_MEDIAN_MULT * float(np.median(e)))
+            j = int(np.argmax(e))
+            if e[j] <= thr:
+                break
+            pruned.append(sel.pop(j))
+            fit = fit_model(model, ds, sel)
+            pruned += [p for p in fit.ill_conditioned if p not in pruned]
+            sel = list(fit.used)
+            dropped += 1
+        if dropped == 0:
+            break
+        taken = set(sel) | set(pruned)
+        remaining = [p for p in pool if p not in taken]
+        need = max_frames - len(sel)
+        if remaining and need > 0:
+            extra = farthest_point_sample(ds.F, remaining, need, selected=sel)
+            if extra:
+                fit = fit_model(model, ds, sel + extra)
+                pruned += [p for p in fit.ill_conditioned if p not in pruned]
+                sel = list(fit.used)
+    lost_mask = cells_before & ~occupied_cells(ds, sel)
+    return SelectedFit(fit, sel, pruned, describe_sparse(lost_mask) if lost_mask.any() else None)
+
+
+def solve_pose(model: str, ds: Dataset, corners: np.ndarray, K: np.ndarray, D: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Board pose for a held-out frame with K, D fixed (IPPE + Levenberg-Marquardt refinement)."""
+    obj = ds.obj
+    try:
+        if model == "equidistant":
+            und = cv2.fisheye.undistortPoints(corners.reshape(1, -1, 2).astype(np.float64), K, D).reshape(-1, 2)
+            if not np.all(np.isfinite(und)):
+                return None
+            I, z = np.eye(3), np.zeros((1, 5))
+            ok, r, t = cv2.solvePnP(obj, und, I, z, flags=cv2.SOLVEPNP_IPPE)
+            if not ok:
+                return None
+            r, t = cv2.solvePnPRefineLM(obj, und, I, z, r, t)
+        else:
+            ok, r, t = cv2.solvePnP(obj, corners.astype(np.float64), K, D, flags=cv2.SOLVEPNP_IPPE)
+            if not ok:
+                return None
+            r, t = cv2.solvePnPRefineLM(obj, corners.astype(np.float64), K, D, r, t)
+    except cv2.error:
+        return None
+    return r, t
+
+
+def validation_rms(model: str, ds: Dataset, positions: Sequence[int], K: np.ndarray, D: np.ndarray) -> Tuple[Optional[float], int]:
+    """RMS over all held-out corners, with each held-out board's pose estimated from K, D."""
+    sq = []
+    for i in positions:
+        pose = solve_pose(model, ds, ds.corners(i), K, D)
+        if pose is None:
+            continue
+        p = project_points(model, ds.obj, pose[0], pose[1], K, D)
+        d = p - ds.corners(i)
+        e = np.sum(d * d, axis=1)
+        if np.all(np.isfinite(e)):
+            sq.append(e)
+    if not sq:
+        return None, 0
+    return math.sqrt(float(np.mean(np.concatenate(sq)))), len(sq)
+
+
+def sanity_problems(K: np.ndarray, D: np.ndarray, W: int, H: int) -> List[str]:
+    if not (np.all(np.isfinite(K)) and np.all(np.isfinite(D))):
+        return ["the solver returned invalid numbers"]
+    p = []
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    if fx <= 0 or fy <= 0:
+        return ["negative focal length"]
+    if not (SANITY_ASPECT[0] <= fx / fy <= SANITY_ASPECT[1]):
+        p.append(f"fx/fy = {fx / fy:.3f} (expected {SANITY_ASPECT[0]}-{SANITY_ASPECT[1]})")
+    if abs(cx - W / 2) > SANITY_PP_FRAC * W:
+        p.append(f"principal point x = {cx:.0f} px is far from the image center ({W / 2:.0f})")
+    if abs(cy - H / 2) > SANITY_PP_FRAC * H:
+        p.append(f"principal point y = {cy:.0f} px is far from the image center ({H / 2:.0f})")
+    return p
+
+
+# --------------------------------------------------------------------------- held-out split (R1)
+@dataclasses.dataclass
+class Split:
+    train: List[int]
+    val: List[int]
+    guard: List[int]
+    method: str  # "time", "random" or "none"
+    note: Optional[str]
+
+
+def split_train_val(pool: Sequence[int], timestamps: Sequence[Optional[float]], ordered: bool) -> Split:
+    """Hold out every 5th 2-second chunk and drop training frames within 0.5 s of it."""
+    pool = list(pool)
+    n = len(pool)
+    if n < MIN_FRAMES_FOR_VALIDATION:
+        return Split(pool, [], [], "none", f"only {n} sharp boards, so none were held out for checking (need {MIN_FRAMES_FOR_VALIDATION})")
+    need_val = max(5, int(math.ceil(0.15 * n)))
+    ts = [timestamps[i] for i in pool]
+    if ordered and all(t is not None for t in ts):
+        t = np.asarray(ts, dtype=np.float64)
+        chunk = np.floor((t - t.min()) / VAL_CHUNK_S).astype(np.int64)
+        for off in VAL_OFFSETS:
+            vmask = (chunk % VAL_EVERY) == off
+            if vmask.sum() < need_val:
+                continue
+            vt = np.sort(t[vmask])
+            k = np.searchsorted(vt, t)
+            left = vt[np.clip(k - 1, 0, len(vt) - 1)]
+            right = vt[np.clip(k, 0, len(vt) - 1)]
+            near = np.minimum(np.abs(t - left), np.abs(t - right))
+            gmask = (~vmask) & (near <= VAL_GUARD_S)
+            tmask = (~vmask) & (~gmask)
+            if tmask.sum() < MIN_TRAIN:
+                continue
+            pick = lambda m: [pool[i] for i in np.nonzero(m)[0]]  # noqa: E731
+            return Split(pick(tmask), pick(vmask), pick(gmask), "time", None)
+        return Split(pool, [], [], "none", "could not hold out enough frames without overlapping the training frames")
+    rng = np.random.default_rng(SEED)
+    perm = rng.permutation(n)
+    nv = max(need_val, int(round(RANDOM_VAL_FRAC * n)))
+    val = sorted(pool[i] for i in perm[:nv])
+    train = sorted(pool[i] for i in perm[nv:])
+    return Split(train, val, [], "random", "frames have no time order, so a random 20% was held out")
+
+
+# --------------------------------------------------------------------------- calibration pipeline
+@dataclasses.dataclass
+class Candidate:
+    model: str
+    sf: Optional[SelectedFit]
+    val_rms: Optional[float]
+    n_val: int
+    problems: List[str]
+
+    @property
+    def ok(self) -> bool:
+        return self.sf is not None and not self.problems
+
+    @property
+    def score(self) -> float:
+        if self.val_rms is not None:
+            return self.val_rms
+        return self.sf.fit.rms if self.sf else float("inf")
+
+
+def evaluate_candidate(model: str, ds: Dataset, split: Split, max_frames: int) -> Candidate:
+    try:
+        sf = fit_with_pruning(model, ds, split.train, max_frames)
+    except (cv2.error, np.linalg.LinAlgError, CalibrationFailed) as e:
+        msg = str(e).strip().splitlines()[-1] if str(e).strip() else type(e).__name__
+        return Candidate(model, None, None, 0, [f"solver failed ({msg[:120]})"])
+    vr, nv = (None, 0)
+    if split.val:
+        vr, nv = validation_rms(model, ds, split.val, sf.fit.K, sf.fit.D)
+    problems = sanity_problems(sf.fit.K, sf.fit.D, *ds.image_size)
+    if split.val and vr is None:
+        problems.append("could not be checked against the held-out frames")
+    return Candidate(model, sf, vr, nv, problems)
+
+
+def choose_model(requested: str, ds: Dataset, split: Split, max_frames: int, log: Callable[[str], None] = _info) -> Tuple[Candidate, str, Dict[str, Candidate]]:
+    """Fit the candidate model(s) and pick one. Returns (winner, reason, all candidates)."""
+    models = ["plumb_bob", "equidistant"] if requested == "auto" else [requested]
+    cands: Dict[str, Candidate] = {}
+    for m in models:
+        log(f"Fitting the {m} lens model...")
+        cands[m] = evaluate_candidate(m, ds, split, max_frames)
+    if requested != "auto":
+        c = cands[requested]
+        if c.sf is None:
+            raise CalibrationFailed(f"The {requested} model could not be fitted: {'; '.join(c.problems)}.")
+        return c, "set by you", cands
+    pb, eq = cands["plumb_bob"], cands["equidistant"]
+    what = "held-out" if split.val else "training"
+    if pb.ok and eq.ok:
+        if eq.score <= AUTO_FISHEYE_GAIN * pb.score:
+            gain = 100.0 * (1 - eq.score / pb.score)
+            return eq, f"auto: {gain:.1f}% lower {what} RMS than plumb_bob", cands
+        worse = 100.0 * (eq.score / pb.score - 1)
+        if worse >= 0:
+            return pb, f"auto: equidistant was {worse:.1f}% worse", cands
+        return pb, f"auto: equidistant was only {-worse:.1f}% better", cands
+    if pb.ok:
+        return pb, f"auto: equidistant rejected ({'; '.join(eq.problems)})", cands
+    if eq.ok:
+        return eq, f"auto: plumb_bob rejected ({'; '.join(pb.problems)})", cands
+    detail = "; ".join(f"{c.model}: {', '.join(c.problems)}" for c in (pb, eq))
+    raise CalibrationFailed(
+        "Neither lens model gave a believable result (" + detail + "). "
+        "Usually the views are too similar: capture again with the board tilted 30-50 degrees "
+        "and moved into every corner of the image."
+    )
+
+
+def _grade(value: Optional[float], good: float, ok: float, higher_is_better: bool) -> str:
+    if value is None or not math.isfinite(value):
+        return "N/A"
+    if higher_is_better:
+        return "GOOD" if value >= good else ("OK" if value >= ok else "POOR")
+    return "GOOD" if value < good else ("OK" if value <= ok else "POOR")
+
+
+@dataclasses.dataclass
+class RunOutcome:
+    result: CalibrationResult
+    run_dir: Path
+    yaml_path: Path
+    latest_path: Path
+    summary: str
+    rms_grade: str
+    coverage_grade: str
+    tilt_grade: str
+    stable: Optional[bool]
+
+
+def _source_label(path: Path) -> str:
+    try:
+        return os.path.relpath(path, Path.cwd())
+    except ValueError:
+        return str(path)
+
+
+def _make_run_dir(output_dir: str, camera_name: str, suffix: str = "") -> Path:
+    base = Path(output_dir) / camera_name
+    stamp = cio.run_stamp() + suffix
+    d = base / stamp
+    k = 2
+    while d.exists():
+        d = base / f"{stamp}_{k}"
+        k += 1
+    d.mkdir(parents=True)
+    return d
+
+
+def load_or_detect(cfg: Dict[str, Any], source: cio.FrameSource, use_cache: bool, progress: bool = True) -> Tuple[List[Detection], Dict[str, Any], Tuple[int, int], Optional[Path], Dict[str, Any]]:
+    """Detections for this source/board/detector/stride: from cache when they match, else detected."""
+    b, a = cfg["board"], cfg["advanced"]
+    key_src = {
+        "source": source.fingerprint(),
+        "cols": b["cols"],
+        "rows": b["rows"],
+        "detector": a["detector"],
+        "stride": source.stride,
+        "opencv": cio.opencv_version(),
+    }
+    cache_key = json.dumps(key_src, sort_keys=True)
+    if use_cache:
+        hit = cio.find_cached_detections(cfg["output_dir"], cache_key)
+        if hit is not None:
+            arrays, meta = cio.load_detections(hit)
+            dets = []
+            for k in range(len(arrays["frame_index"])):
+                ts = float(arrays["timestamp"][k])
+                ew = float(arrays["edge_width"][k])
+                dets.append(Detection(
+                    int(arrays["frame_index"][k]), str(arrays["frame_id"][k]),
+                    ts if math.isfinite(ts) else None,
+                    np.asarray(arrays["corners"][k], dtype=np.float64),
+                    ew if math.isfinite(ew) else None,
+                ))
+            _info(f"Using saved board detections from {hit} (delete it or pass --no-cache to re-scan).")
+            return dets, meta["counts"], tuple(meta["image_size"]), hit, {"cache_key": cache_key}
+    dets, counts, size = detect_all_frames(source, b["cols"], b["rows"], a["detector"], a["workers"], progress)
+    return dets, counts, size, None, {"cache_key": cache_key}
+
+
+def _save_cache(path: Path, dets: List[Detection], counts: Dict[str, Any], size: Tuple[int, int], cache_key: str, source: cio.FrameSource) -> None:
+    P = dets[0].corners.shape[0] if dets else 0
+    arrays = {
+        "frame_index": np.array([d.index for d in dets], dtype=np.int64),
+        "frame_id": np.array([d.frame_id for d in dets], dtype=str) if dets else np.array([], dtype=str),
+        "timestamp": np.array([np.nan if d.timestamp is None else d.timestamp for d in dets], dtype=np.float64),
+        "corners": np.stack([d.corners for d in dets]) if dets else np.zeros((0, P, 2)),
+        "edge_width": np.array([np.nan if d.edge_width is None else d.edge_width for d in dets], dtype=np.float64),
+    }
+    meta = {
+        "cache_key": cache_key,
+        "counts": counts,
+        "image_size": list(size),
+        "source": str(source.path),
+        "ordered": bool(source.ordered),
+        "created": cio.now_iso(),
+    }
+    cio.save_detections(path, arrays, meta)
+
+
+def run_calibration(
+    cfg: Dict[str, Any],
+    source_path: os.PathLike,
+    use_cache: bool = True,
+    make_report: bool = True,
+    progress: bool = True,
+) -> RunOutcome:
+    """The whole `calibrate` command. Never writes outside cfg['output_dir']."""
+    b, a = cfg["board"], cfg["advanced"]
+    cols, rows = b["cols"], b["rows"]
+    source = cio.FrameSource(source_path, a["frame_stride"])
+    run_dir = _make_run_dir(cfg["output_dir"], cfg["camera_name"])
+    dets, counts, image_size, cache_hit, cache_info = load_or_detect(cfg, source, use_cache, progress)
+    _save_cache(run_dir / cio.CACHE_FILE, dets, counts, image_size, cache_info["cache_key"], source)
+    W, H = image_size
+
+    read, found = int(counts["frames_read"]), len(dets)
+    if found == 0:
+        _info(f"No {cols}x{rows} board found in {read} frames. Checking whether the board has a different size...")
+        guess = suggest_board_size(source, (cols, rows))
+        hint = (
+            f"It looks like a {guess[0]}x{guess[1]} board: rerun with --board {guess[0]}x{guess[1]}."
+            if guess
+            else "Check that the whole board is visible and that --board counts INNER corners (squares minus 1 each way)."
+        )
+        msg = f"No {cols}x{rows} board found in {read} frames. {hint}"
+        (run_dir / "summary.txt").write_text(msg + "\n", encoding="utf-8")
+        raise CalibrationFailed(msg)
+
+    max_edge = a["max_edge_width_px"]
+    sharp = [i for i, d in enumerate(dets) if max_edge is None or d.edge_width is None or d.edge_width <= max_edge]
+    n_blurry = found - len(sharp)
+    if len(sharp) < MIN_BOARDS:
+        if found < MIN_BOARDS:
+            msg = (f"Only {found} usable boards found (need at least {MIN_BOARDS}). "
+                   "Capture more views: python camcal.py capture")
+        else:
+            msg = (f"Only {len(sharp)} of {found} boards are sharp enough (edge width <= {max_edge} px). "
+                   "Add light and hold the board still, or relax the limit with --max-edge-width 6.")
+        (run_dir / "summary.txt").write_text(msg + "\n", encoding="utf-8")
+        raise CalibrationFailed(msg)
+
+    ds = Dataset(dets, cols, rows, b["square_size_m"], image_size)
+    split = split_train_val(sharp, [d.timestamp for d in dets], source.ordered)
+    max_frames = a["max_frames"]
+    winner, reason, cands = choose_model(cfg["model"], ds, split, max_frames)
+    model = winner.model
+
+    final_note = None
+    final = winner.sf
+    if split.val:
+        final_pool = [p for p in sharp if p not in set(winner.sf.pruned)]
+        _info("Final fit on all sharp boards...")
+        try:
+            final = fit_with_pruning(model, ds, final_pool, max_frames)
+        except (cv2.error, np.linalg.LinAlgError, CalibrationFailed) as e:
+            final_note = f"The final refit failed ({type(e).__name__}); saved the validated training fit instead."
+    fit = final.fit
+
+    # ---------------- diagnostics
+    corner_sets = [ds.corners(i) for i in final.selected]
+    cell_counts = cell_frame_counts(corner_sets, W, H)
+    coverage = float(np.mean(cell_counts >= COVERAGE_MIN_FRAMES))
+    sparse_desc = describe_sparse(cell_counts < COVERAGE_MIN_FRAMES)
+    angles = view_angles(fit.rvecs, fit.tvecs, ds.board_center)
+    tilt_share = float(np.mean(angles >= TILT_DEG)) if len(angles) else 0.0
+    stability = None
+    if split.val and final is not winner.sf:
+        K1, K2 = winner.sf.fit.K, fit.K
+        dfx = abs(K1[0, 0] - K2[0, 0]) / K2[0, 0]
+        dfy = abs(K1[1, 1] - K2[1, 1]) / K2[1, 1]
+        dcx, dcy = abs(K1[0, 2] - K2[0, 2]), abs(K1[1, 2] - K2[1, 2])
+        stability = {"dfx": dfx, "dfy": dfy, "dcx": dcx, "dcy": dcy,
+                     "stable": bool(max(dfx, dfy) <= STABILITY_F_FRAC and max(dcx, dcy) <= STABILITY_C_PX)}
+
+    rms_value = winner.val_rms if winner.val_rms is not None else fit.rms
+    rms_grade = _grade(rms_value, RMS_GOOD, RMS_OK, higher_is_better=False)
+    cov_grade = _grade(coverage, COV_GOOD, COV_OK, higher_is_better=True)
+    tilt_grade = _grade(tilt_share, TILT_GOOD, TILT_OK, higher_is_better=True)
+    final_problems = sanity_problems(fit.K, fit.D, W, H)
+
+    # ---------------- save
+    meta = {
+        "frames_used": [ds.dets[i].frame_id for i in final.selected],
+        "model_selected_by": reason,
+        "board": {"cols": cols, "rows": rows, "square_size_m": b["square_size_m"]},
+        "source": _source_label(source.path),
+        "opencv_version": cio.opencv_version(),
+        "camcal_version": CAMCAL_VERSION,
+        "created": cio.now_iso(),
+    }
+    result = CalibrationResult(
+        camera_name=cfg["camera_name"], image_width=W, image_height=H, model=model,
+        K=fit.K, D=cio.normalize_distortion(fit.D, model),
+        reprojection_error_rms=fit.rms, validation_rms=winner.val_rms,
+        images_used=len(final.selected), metadata=meta,
+    )
+    yaml_path = cio.save_calibration(result, run_dir / "calibration.yaml", a["yaml_matrix_format"], a["strict_ros"])
+    latest = Path(cfg["output_dir"]) / cfg["camera_name"] / "latest.yaml"
+    shutil.copyfile(yaml_path, latest)
+
+    # ---------------- summary
+    lines: List[str] = []
+    lines.append(f"camcal {CAMCAL_VERSION} | OpenCV {cio.opencv_version()} | {_source_label(source.path)} | board {cols}x{rows}")
+    total = source.total
+    unit = "images" if source.kind == "folder" else "frames"
+    if total:
+        how = f"all {total:,} {unit}" if source.stride == 1 else f"{_ordinal(source.stride)} of {total:,} {unit}"
+    else:
+        how = f"{_ordinal(source.stride)} frame"
+    lines.append(f"Frames read           {read:5d}  ({how})")
+    if counts.get("unreadable"):
+        lines.append(f"Unreadable files      {counts['unreadable']:5d}  (skipped)")
+    lines.append(f"Board found           {found:5d}  ({100.0 * found / max(read, 1):.0f}%)")
+    blur_txt = f"{n_blurry} blurry: edge width > {max_edge:g} px" if max_edge is not None else "blur check off"
+    lines.append(f"Sharp enough          {len(sharp):5d}  ({blur_txt})")
+    if split.val:
+        split_txt = "2 s time chunks" if split.method == "time" else "random 20%"
+        lines.append(f"  Held out to check   {len(split.val):5d}  ({split_txt})")
+        if split.guard:
+            lines.append(f"  Guard band          {len(split.guard):5d}  (within {VAL_GUARD_S:g} s of held-out frames; not used)")
+        lines.append(f"  Training pool       {len(split.train):5d}")
+    w_pruned = len(winner.sf.pruned)
+    lines.append(f"Training fit          {len(winner.sf.selected):5d}  (most varied views; {w_pruned} outlier{'s' if w_pruned != 1 else ''} dropped)")
+    if final is not winner.sf:
+        lines.append(f"Final fit             {len(final.selected):5d}  (re-selected from all sharp boards; {len(final.pruned)} dropped)")
+    lines.append("")
+    lines.append(f"Model         {model}  ({reason})")
+    if winner.val_rms is not None:
+        lines.append(f"Held-out RMS  {winner.val_rms:.2f} px  -> {rms_grade:<5} (GOOD < {RMS_GOOD}, OK {RMS_GOOD}-{RMS_OK}, POOR > {RMS_OK})")
+    else:
+        lines.append(f"Training RMS  {fit.rms:.2f} px  -> {rms_grade:<5} (no frames held out; this number is optimistic)")
+    lines.append(f"Coverage      {coverage:.0%} of image grid -> {cov_grade}")
+    warnings: List[str] = []
+    fixes: List[str] = []
+    if sparse_desc and cov_grade != "GOOD":
+        lines.append(f"  ! Few or no corners in {sparse_desc}.")
+        if sparse_desc == "most of the image":
+            lines.append("    Next capture: move the board over the whole image, especially the corners and edges.")
+            fixes.append("move the board over the whole image, especially the corners and edges")
+        else:
+            lines.append("    Next capture: hold the board there.")
+            fixes.append(f"hold the board in {sparse_desc}")
+    elif sparse_desc:
+        lines.append(f"  Weakest area: {sparse_desc}.")
+    lines.append(f"Tilt          {tilt_share:.0%} of views tilted >= {TILT_DEG:g} deg -> {tilt_grade}")
+    if tilt_grade != "GOOD":
+        lines.append("  ! Tilt the board 30-50 degrees left, right, up and down.")
+        fixes.append("tilt the board 30-50 degrees")
+    if stability is not None:
+        sg = "GOOD" if stability["stable"] else "WARNING"
+        lines.append(
+            f"Stability     fx changed {100 * stability['dfx']:.1f}%, cx {stability['dcx']:.1f} px between fits -> {sg}"
+        )
+        if not stability["stable"]:
+            lines.append("  ! Unstable: capture more varied views.")
+            fixes.append("capture more varied views")
+    if winner.sf.coverage_lost:
+        warnings.append(f"Outlier pruning removed every view in {winner.sf.coverage_lost}.")
+    if final_problems:
+        warnings.append("Sanity check: " + "; ".join(final_problems) + ".")
+    if read and found / read < LOW_DETECTION_FRAC:
+        warnings.append(
+            f"The board was found in only {100.0 * found / read:.1f}% of frames. board.cols and board.rows must count "
+            f"INNER corners (squares minus 1). Current: {cols}x{rows}."
+        )
+    if counts.get("sharpness_failed"):
+        warnings.append(f"Sharpness could not be measured on {counts['sharpness_failed']} board(s); they were kept.")
+    if split.note:
+        warnings.append(split.note[0].upper() + split.note[1:] + ".")
+    if source.timing_note:
+        warnings.append(source.timing_note)
+    if final_note:
+        warnings.append(final_note)
+    if b["square_size_m"] is None:
+        warnings.append("No square size given: K and D are unaffected; board poses are in square units.")
+    for n in winner.sf.fit.notes + fit.notes:
+        warnings.append("Fisheye solver: " + n + ".")
+    if warnings:
+        lines.append("")
+        lines.extend(f"Note: {w}" for w in warnings)
+    lines.append("")
+    grades = {rms_grade, cov_grade, tilt_grade}
+    if "POOR" in grades or final_problems:
+        nxt = "Not reliable yet. Capture again with `python camcal.py capture`" + (f" and {fixes[0]}." if fixes else ".")
+    elif fixes:
+        nxt = f"Usable as is. For better accuracy, {fixes[0]} and capture again (`python camcal.py capture`)."
+    elif rms_grade == "OK":
+        extra = f", adding views in {sparse_desc}" if sparse_desc else ""
+        nxt = ("Usable as is. To get below 0.5 px, capture again with `python camcal.py capture` "
+               f"(it saves sharp, uncompressed views){extra}.")
+    else:
+        nxt = f"Ready to use: load {latest} with calib_io.load_calibration()."
+    lines.append(f"Next step: {nxt}")
+    lines.append(f"Saved {yaml_path}")
+    lines.append(f"Latest copy {latest}")
+    summary = "\n".join(lines) + "\n"
+    (run_dir / "summary.txt").write_text(summary, encoding="utf-8")
+
+    if make_report:
+        try:
+            idx = ds.sharpest(final.selected)
+            raw = source.read_frame(ds.dets[idx].index)
+            save_report_png(run_dir / "report.png", ds, final, cell_counts, coverage, result, raw)
+        except Exception as e:  # the report is a nice-to-have; never fail the run for it
+            _err(f"Note: could not draw report.png ({type(e).__name__}: {e}).")
+
+    return RunOutcome(result, run_dir, yaml_path, latest, summary, rms_grade, cov_grade, tilt_grade,
+                      None if stability is None else stability["stable"])
+
+
+def save_report_png(path: Path, ds: Dataset, final: SelectedFit, cell_counts: np.ndarray, coverage: float,
+                    calib: CalibrationResult, raw: Optional[np.ndarray]) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    W, H = ds.image_size
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.4), gridspec_kw={"width_ratios": [1.0, 0.9, 1.6]})
+    fig.patch.set_facecolor("white")
+
+    ax = axes[0]
+    ax.imshow(cell_counts, cmap="Blues", extent=(0, W, H, 0), vmin=0, vmax=max(6, int(cell_counts.max())),
+              interpolation="nearest", alpha=0.85)
+    pts = np.concatenate([ds.corners(i) for i in final.selected])
+    ax.scatter(pts[:, 0], pts[:, 1], s=1.5, color=C_TEXT, alpha=0.35, linewidths=0)
+    for r in range(GRID_ROWS):
+        for c in range(GRID_COLS):
+            n = int(cell_counts[r, c])
+            x, y = (c + 0.5) * W / GRID_COLS, (r + 0.5) * H / GRID_ROWS
+            if n < COVERAGE_MIN_FRAMES:
+                ax.add_patch(plt.Rectangle((c * W / GRID_COLS, r * H / GRID_ROWS), W / GRID_COLS, H / GRID_ROWS,
+                                           fill=False, edgecolor=C_RED, linewidth=1.5))
+            ax.text(x, y, str(n), ha="center", va="center", fontsize=9,
+                    color="white" if n >= 0.6 * max(6, cell_counts.max()) else C_TEXT)
+    for k in range(1, GRID_COLS):
+        ax.axvline(k * W / GRID_COLS, color="white", linewidth=0.8)
+    for k in range(1, GRID_ROWS):
+        ax.axhline(k * H / GRID_ROWS, color="white", linewidth=0.8)
+    ax.set_xlim(0, W)
+    ax.set_ylim(H, 0)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_title(f"Where the board was seen: {coverage:.0%} of cells have 3+ views\n(red outline = needs more views)",
+                 fontsize=10, color=C_TEXT)
+
+    ax = axes[1]
+    e = np.sort(final.fit.per_image)[::-1]
+    ax.bar(np.arange(len(e)), e, width=0.8, color=C_BLUE, edgecolor="white", linewidth=0.5)
+    med = float(np.median(e))
+    cut = max(OUTLIER_MIN_PX, OUTLIER_MEDIAN_MULT * med)
+    ax.axhline(med, color=C_TEXT2, linestyle="--", linewidth=1)
+    ax.text(len(e) - 0.5, med, f" median {med:.2f}", va="bottom", ha="right", fontsize=8, color=C_TEXT2)
+    if cut < max(e.max() * 1.5, cut + 0.1):
+        ax.axhline(cut, color=C_RED, linestyle=":", linewidth=1)
+        ax.text(len(e) - 0.5, cut, f" outlier cut {cut:.2f}", va="bottom", ha="right", fontsize=8, color=C_RED)
+    ax.set_xlabel("frames in the final fit (worst to best)", fontsize=9, color=C_TEXT2)
+    ax.set_ylabel("reprojection RMS (px)", fontsize=9, color=C_TEXT2)
+    ax.set_title(f"Error per frame: overall {final.fit.rms:.2f} px", fontsize=10, color=C_TEXT)
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+    ax.tick_params(labelsize=8, colors=C_TEXT2)
+
+    ax = axes[2]
+    if raw is not None:
+        und = cio.Undistorter(calib, balance=0.0).undistort(raw)
+        gap = np.full((raw.shape[0], 12, 3), 255, np.uint8)
+        both = np.hstack([raw, gap, und])
+        ax.imshow(cv2.cvtColor(both, cv2.COLOR_BGR2RGB))
+        ax.set_title("Original (left) and undistorted (right)", fontsize=10, color=C_TEXT)
+    else:
+        ax.text(0.5, 0.5, "preview unavailable", ha="center", va="center", color=C_TEXT2)
+    ax.axis("off")
+    rms_txt = f"held-out {calib.validation_rms:.2f} px" if calib.validation_rms is not None else f"training {calib.reprojection_error_rms:.2f} px"
+    fig.suptitle(f"{calib.camera_name}: {calib.model}, {rms_txt}, {calib.images_used} frames", fontsize=12, color=C_TEXT)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+# --------------------------------------------------------------------------- sweep (advanced)
+def run_sweep(cfg: Dict[str, Any], source_path: os.PathLike, use_cache: bool = True, progress: bool = True) -> Tuple[Path, int, str]:
+    """Validation RMS vs number of frames. Diagnostic only: never writes a calibration file."""
+    b, a = cfg["board"], cfg["advanced"]
+    source = cio.FrameSource(source_path, a["frame_stride"])
+    run_dir = _make_run_dir(cfg["output_dir"], cfg["camera_name"], "_sweep")
+    dets, counts, image_size, _hit, info = load_or_detect(cfg, source, use_cache, progress)
+    _save_cache(run_dir / cio.CACHE_FILE, dets, counts, image_size, info["cache_key"], source)
+    max_edge = a["max_edge_width_px"]
+    sharp = [i for i, d in enumerate(dets) if max_edge is None or d.edge_width is None or d.edge_width <= max_edge]
+    if len(sharp) < MIN_FRAMES_FOR_VALIDATION:
+        raise CalibrationFailed(f"Sweep needs at least {MIN_FRAMES_FOR_VALIDATION} sharp boards; found {len(sharp)}.")
+    ds = Dataset(dets, b["cols"], b["rows"], b["square_size_m"], image_size)
+    split = split_train_val(sharp, [d.timestamp for d in dets], source.ordered)
+    if not split.val:
+        raise CalibrationFailed(f"Sweep needs held-out frames, but {split.note}.")
+    model = cfg["model"]
+    if model == "auto":
+        model = choose_model("auto", ds, split, a["max_frames"])[0].model
+    top = min(len(split.train), 2 * a["max_frames"])
+    ns = [n for n in range(SWEEP_STEP, top + 1, SWEEP_STEP) if n >= MIN_TRAIN] or [top]
+    ranked = sorted(split.train, key=lambda i: ds.edge[i])
+    seeds = [ranked[int(k * len(ranked) / SWEEP_TRIALS)] for k in range(SWEEP_TRIALS)]
+    rows_out = []
+    _info(f"Sweeping {len(ns)} sizes x {SWEEP_TRIALS} trials with the {model} model...")
+    for n in ns:
+        tr, va = [], []
+        for s in seeds:
+            sel = farthest_point_sample(ds.F, split.train, n, seed=s)
+            try:
+                f = fit_model(model, ds, sel)
+            except (cv2.error, CalibrationFailed):
+                continue
+            v, _ = validation_rms(model, ds, split.val, f.K, f.D)
+            if v is not None:
+                tr.append(f.rms)
+                va.append(v)
+        if va:
+            rows_out.append((n, float(np.mean(tr)), float(np.mean(va)), float(np.min(va)), float(np.max(va))))
+    if not rows_out:
+        raise CalibrationFailed("No sweep point could be fitted.")
+    best = min(r[2] for r in rows_out)
+    rec = next(r[0] for r in rows_out if r[2] <= 1.02 * best)
+    with open(run_dir / "sweep.csv", "w", encoding="utf-8") as fh:
+        fh.write("frames,train_rms_px,heldout_rms_px,heldout_min_px,heldout_max_px\n")
+        for r in rows_out:
+            fh.write(",".join(f"{x:.4f}" if isinstance(x, float) else str(x) for x in r) + "\n")
+    _plot_sweep(run_dir / "sweep.png", rows_out, rec, model)
+    text = (
+        f"Sweep ({model}, {len(split.val)} held-out frames): held-out RMS levels off at {best:.3f} px.\n"
+        f"Recommended max_frames: {rec} (smallest count within 2% of the best).\n"
+        f"Plot: {run_dir / 'sweep.png'}   Data: {run_dir / 'sweep.csv'}\n"
+        "No calibration file was written; run `calibrate` for that.\n"
+    )
+    (run_dir / "summary.txt").write_text(text, encoding="utf-8")
+    return run_dir, rec, text
+
+
+def _plot_sweep(path: Path, rows: List[tuple], rec: int, model: str) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    n = [r[0] for r in rows]
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.plot(n, [r[1] for r in rows], color=C_BLUE, linewidth=2, marker="o", markersize=4, label="training RMS")
+    ax.fill_between(n, [r[3] for r in rows], [r[4] for r in rows], color=C_ORANGE, alpha=0.18, linewidth=0)
+    ax.plot(n, [r[2] for r in rows], color=C_ORANGE, linewidth=2, marker="o", markersize=4, label="held-out RMS")
+    ax.axvline(rec, color=C_TEXT2, linestyle="--", linewidth=1)
+    ax.text(rec, ax.get_ylim()[1], f" recommended {rec}", va="top", fontsize=9, color=C_TEXT2)
+    ax.set_xlabel("frames used in the fit", color=C_TEXT2)
+    ax.set_ylabel("RMS (px)", color=C_TEXT2)
+    ax.set_title(f"How many frames are enough? ({model})", color=C_TEXT)
+    ax.legend(frameon=False)
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+    ax.grid(axis="y", color="#e6e6e6", linewidth=0.8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+# --------------------------------------------------------------------------- camera helpers
+def _mac_camera_hint() -> str:
+    if sys.platform == "darwin":
+        return (
+            " On macOS: System Settings -> Privacy & Security -> Camera -> turn on your terminal app "
+            "(Terminal, iTerm or VS Code), then quit and reopen it."
+        )
+    return " Check that no other app is using the camera."
+
+
+def open_camera(device: Any, width: int, height: int) -> Tuple[Any, np.ndarray, bool, float]:
+    """Open a camera index (live) or a video file (replayed as if live, for testing).
+
+    Returns (capture, first_frame, is_live, source_fps).
+    """
+    is_file = isinstance(device, str) and not device.strip().isdigit()
+    if is_file:
+        p = Path(device).expanduser()
+        if not p.is_file():
+            raise InputError(f"Video file not found: {p}")
+        cap = cv2.VideoCapture(str(p))
+    else:
+        cap = cv2.VideoCapture(int(device))
+    if not cap.isOpened():
+        cap.release()
+        raise InputError(f"Could not open camera {device}." + ("" if is_file else _mac_camera_hint()))
+    if not is_file:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        try:
+            cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)  # focus changes the calibration; lock it when the camera allows
+        except cv2.error:
+            pass
+    ok, first = cap.read()
+    if not ok or first is None:
+        cap.release()
+        raise InputError(f"Camera {device} opened but sent no image." + ("" if is_file else _mac_camera_hint()))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    if not math.isfinite(fps) or fps <= 0 or fps > 1000:
+        fps = 30.0
+    return cap, first, not is_file, fps
+
+
+def _put_text(img: np.ndarray, text: str, org: Tuple[int, int], color: Tuple[int, int, int] = BGR_WHITE,
+              scale: float = 0.6, bg: Optional[Tuple[int, int, int]] = (0, 0, 0)) -> None:
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), base = cv2.getTextSize(text, font, scale, 1)
+    x, y = org
+    if bg is not None:
+        cv2.rectangle(img, (x - 4, y - th - 5), (x + tw + 4, y + base + 3), bg, -1)
+    cv2.putText(img, text, (x, y), font, scale, color, 1, cv2.LINE_AA)
+
+
+def _draw_grid(img: np.ndarray, counts: np.ndarray, target: Optional[Tuple[int, int]] = None) -> None:
+    H, W = img.shape[:2]
+    overlay = img.copy()
+    for r in range(GRID_ROWS):
+        for c in range(GRID_COLS):
+            x0, y0 = int(c * W / GRID_COLS), int(r * H / GRID_ROWS)
+            x1, y1 = int((c + 1) * W / GRID_COLS), int((r + 1) * H / GRID_ROWS)
+            n = counts[r, c]
+            if n >= COVERAGE_MIN_FRAMES:
+                cv2.rectangle(overlay, (x0, y0), (x1, y1), BGR_GREEN, -1)
+            elif n > 0:
+                cv2.rectangle(overlay, (x0, y0), (x1, y1), BGR_YELLOW, -1)
+    cv2.addWeighted(overlay, 0.22, img, 0.78, 0, dst=img)
+    for c in range(1, GRID_COLS):
+        x = int(c * W / GRID_COLS)
+        cv2.line(img, (x, 0), (x, H), (200, 200, 200), 1)
+    for r in range(1, GRID_ROWS):
+        y = int(r * H / GRID_ROWS)
+        cv2.line(img, (0, y), (W, y), (200, 200, 200), 1)
+    if target is not None:
+        r, c = target
+        x0, y0 = int(c * W / GRID_COLS), int(r * H / GRID_ROWS)
+        x1, y1 = int((c + 1) * W / GRID_COLS), int((r + 1) * H / GRID_ROWS)
+        cv2.rectangle(img, (x0 + 2, y0 + 2), (x1 - 2, y1 - 2), BGR_BLUE, 3)
+
+
+# --------------------------------------------------------------------------- guided capture
+class CaptureSession:
+    """Decides, frame by frame, which views to keep. Has no window code, so it is testable."""
+
+    def __init__(self, cols: int, rows: int, image_size: Tuple[int, int], out_dir: Path,
+                 max_edge_width: Optional[float], goal: int = CAPTURE_GOAL, cap: int = CAPTURE_MAX):
+        self.cols, self.rows = cols, rows
+        self.W, self.H = image_size
+        self.out_dir = Path(out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.max_edge = max_edge_width
+        self.goal, self.cap = goal, cap
+        self.obj = make_object_points(cols, rows, 1.0)
+        f = 0.8 * self.W  # rough focal length, only for the live tilt estimate
+        self.K_guess = np.array([[f, 0, self.W / 2.0], [0, f, self.H / 2.0], [0, 0, 1.0]])
+        self.center = np.array([(cols - 1) / 2.0, (rows - 1) / 2.0, 0.0])
+        self.feats: List[np.ndarray] = []
+        self.tilted: List[bool] = []
+        self.corner_sets: List[np.ndarray] = []
+        self.times: Dict[str, float] = {}
+        self.prev: Optional[np.ndarray] = None
+        self.last_save_t = -1e9
+
+    @property
+    def n_saved(self) -> int:
+        return len(self.feats)
+
+    def counts(self) -> np.ndarray:
+        return cell_frame_counts(self.corner_sets, self.W, self.H)
+
+    def coverage(self) -> float:
+        return float(np.mean(self.counts() >= COVERAGE_MIN_FRAMES))
+
+    def tilt_share(self) -> float:
+        return float(np.mean(self.tilted)) if self.tilted else 0.0
+
+    @property
+    def done(self) -> bool:
+        if self.n_saved >= self.cap:
+            return True
+        return self.n_saved >= self.goal and self.coverage() >= COV_GOOD and self.tilt_share() >= TILT_GOOD
+
+    def target_cell(self) -> Tuple[int, int]:
+        counts = self.counts().astype(float)
+        rr, cc = np.mgrid[0:GRID_ROWS, 0:GRID_COLS]
+        dist = np.hypot(rr - (GRID_ROWS - 1) / 2.0, cc - (GRID_COLS - 1) / 2.0)
+        score = counts - 0.01 * dist  # fewest views first; corners and edges win ties
+        r, c = np.unravel_index(int(np.argmin(score)), counts.shape)
+        return int(r), int(c)
+
+    def hint(self, mirror: bool = False) -> str:
+        if self.coverage() < COV_GOOD:
+            r, c = self.target_cell()
+            if mirror:
+                c = GRID_COLS - 1 - c
+            return f"Next: move the board to the {_cell_region(r, c).upper()} of the screen (blue box)"
+        if self.tilt_share() < TILT_GOOD:
+            return "Next: tilt the board 30-50 degrees (left, right, up, down)"
+        if self.n_saved < self.goal:
+            return "Next: keep varying distance and angle"
+        return "All set! Finishing..."
+
+    def _tilt_deg(self, corners: np.ndarray) -> float:
+        try:
+            ok, r, t = cv2.solvePnP(self.obj, corners, self.K_guess, None, flags=cv2.SOLVEPNP_IPPE)
+        except cv2.error:
+            return 0.0
+        if not ok:
+            return 0.0
+        return float(view_angles([r], [t], self.center)[0])
+
+    def process(self, bgr: np.ndarray, t: float, force: bool = False) -> Dict[str, Any]:
+        """Look at one frame; save it if it is sharp, still and a new view."""
+        gray = _to_gray(bgr)
+        corners = detect_board_fast(gray, self.cols, self.rows)
+        state: Dict[str, Any] = {"corners": corners, "saved": False, "edge": None, "tilt": None}
+        if corners is None:
+            self.prev = None
+            state["status"] = "Show the whole board to the camera"
+            return state
+        motion = None
+        if self.prev is not None:
+            motion = float(np.mean(np.linalg.norm(corners - self.prev, axis=1)))
+        self.prev = corners
+        edge = board_edge_width(gray, self.cols, self.rows, corners)
+        feat = pose_features(corners, self.cols, self.rows, self.W, self.H)
+        tilt = self._tilt_deg(corners)
+        state.update(edge=edge, tilt=tilt, motion=motion)
+        sharp = self.max_edge is None or edge is None or edge <= self.max_edge
+        still = motion is not None and motion <= CAPTURE_STILL_PX
+        novel = not self.feats or float(np.min(np.linalg.norm(np.stack(self.feats) - feat, axis=1))) >= CAPTURE_NOVELTY
+        if not force:
+            if not sharp:
+                state["status"] = f"Too blurry ({edge:.1f} px): hold still or add light"
+                return state
+            if not still:
+                state["status"] = "Hold still..."
+                return state
+            if not novel:
+                state["status"] = "Already have this view: move or tilt the board"
+                return state
+            if t - self.last_save_t < CAPTURE_MIN_GAP_S:
+                state["status"] = "Hold still..."
+                return state
+        name = f"view_{self.n_saved + 1:03d}.png"
+        cv2.imwrite(str(self.out_dir / name), bgr)  # lossless PNG
+        self.feats.append(feat)
+        self.tilted.append(tilt >= TILT_DEG)
+        self.corner_sets.append(corners)
+        self.times[name] = round(float(t), 4)
+        self.last_save_t = t
+        self.write_timestamps()
+        state.update(saved=True, status=f"Saved view {self.n_saved}")
+        return state
+
+    def write_timestamps(self) -> None:
+        (self.out_dir / cio.TIMESTAMPS_FILE).write_text(json.dumps(self.times, indent=1), encoding="utf-8")
+
+    def draw(self, frame: np.ndarray, state: Dict[str, Any], mirror: bool = False) -> np.ndarray:
+        """Preview with overlay. mirror=True flips the display like a selfie camera (saved views are not flipped)."""
+        img = frame.copy()
+        target = None if self.coverage() >= COV_GOOD else self.target_cell()
+        _draw_grid(img, self.counts())
+        if state.get("corners") is not None:
+            cv2.drawChessboardCorners(img, (self.cols, self.rows),
+                                      state["corners"].reshape(-1, 1, 2).astype(np.float32), True)
+        if mirror:
+            img = cv2.flip(img, 1)
+            if target is not None:
+                target = (target[0], GRID_COLS - 1 - target[1])
+        if state.get("saved"):
+            cv2.rectangle(img, (0, 0), (img.shape[1] - 1, img.shape[0] - 1), BGR_GREEN, 14)
+        cov, tilt = self.coverage(), self.tilt_share()
+        items = [
+            (f"Views saved  {self.n_saved}/{self.goal}", self.n_saved >= self.goal),
+            (f"Coverage     {cov:.0%}  (goal {COV_GOOD:.0%})", cov >= COV_GOOD),
+            (f"Tilted views {tilt:.0%}  (goal {TILT_GOOD:.0%})", tilt >= TILT_GOOD),
+        ]
+        texts = [("[x]  " if met else "[  ]  ") + t for t, met in items] + [state.get("status", "")]
+        panel_w = max(cv2.getTextSize(t, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)[0][0] for t in texts) + 24
+        x = 12
+        if target is not None and target[1] < GRID_COLS / 2 and target[0] < 2:
+            x = img.shape[1] - panel_w  # keep the checklist away from the "board here" box
+        y = 30
+        for (text, met), line in zip(items, texts):
+            _put_text(img, line, (x, y), BGR_GREEN if met else BGR_WHITE)
+            y += 28
+        _put_text(img, state.get("status", ""), (x, y + 6), BGR_YELLOW)
+        _put_text(img, self.hint(mirror), (12, img.shape[0] - 44), BGR_WHITE)
+        _put_text(img, "SPACE save this view   Q finish and calibrate   ESC cancel", (12, img.shape[0] - 14),
+                  (200, 200, 200), 0.5)
+        if target is not None:  # drawn last so the checklist never hides it
+            r, c = target
+            H, W = img.shape[:2]
+            x0, y0 = int(c * W / GRID_COLS), int(r * H / GRID_ROWS)
+            x1, y1 = int((c + 1) * W / GRID_COLS), int((r + 1) * H / GRID_ROWS)
+            cv2.rectangle(img, (x0 + 2, y0 + 2), (x1 - 2, y1 - 2), BGR_BLUE, 4)
+            _put_text(img, "board here", (x0 + 8, y1 - 10), BGR_WHITE, 0.55, BGR_BLUE)
+        return img
+
+
+def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, calibrate_after: bool = True,
+                limit_frames: Optional[int] = None, mirror: bool = True) -> int:
+    a, b = cfg["advanced"], cfg["board"]
+    cap, first, live, src_fps = open_camera(device, a["record_width"], a["record_height"])
+    H, W = first.shape[:2]
+    out_dir = Path("captures") / f"{cfg['camera_name']}_{cio.run_stamp()}"
+    session = CaptureSession(b["cols"], b["rows"], (W, H), out_dir, a["max_edge_width_px"])
+    _info(f"Camera gives {W}x{H}. A calibration is only valid at this resolution and focus setting.")
+    _info(f"Saving views to {out_dir}. Hold the board still in each new position; the window shows what to do next.")
+    win = "camcal capture"
+    t0 = time.monotonic()
+    k = 0
+    frame = first
+    aborted = False
+    try:
+        while True:
+            t = (time.monotonic() - t0) if live else k / src_fps
+            force = False
+            if show_window:
+                key = cv2.waitKey(1) & 0xFF
+                if key == 27:
+                    aborted = True
+                    break
+                if key in (ord("q"), ord("Q")):
+                    break
+                force = key == 32
+            state = session.process(frame, t, force=force)
+            if state["saved"] and not show_window and session.n_saved % 10 == 0:
+                _info(f"  {session.n_saved} views saved, coverage {session.coverage():.0%}, tilted {session.tilt_share():.0%}")
+            if show_window:
+                cv2.imshow(win, session.draw(frame, state, mirror))
+                try:
+                    if k > 2 and cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+                except cv2.error:
+                    pass
+            if session.done:
+                if show_window:
+                    done_img = session.draw(frame, dict(state, status="Done! Calibrating..."), mirror)
+                    cv2.imshow(win, done_img)
+                    cv2.waitKey(800)
+                break
+            k += 1
+            if limit_frames and k >= limit_frames:
+                break
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                if live:
+                    _err("The camera stopped sending images.")
+                break
+    finally:
+        cap.release()
+        if show_window:
+            cv2.destroyAllWindows()
+            cv2.waitKey(1)
+    session.write_timestamps()
+    _info(f"Captured {session.n_saved} views (coverage {session.coverage():.0%}, tilted {session.tilt_share():.0%}) in {out_dir}")
+    if aborted:
+        _info("Cancelled. The saved views are kept; calibrate them later with:")
+        _info(f"  python camcal.py calibrate {out_dir}")
+        return 0
+    if session.n_saved < CAPTURE_MIN:
+        _err(f"Only {session.n_saved} views saved; at least {CAPTURE_MIN} are needed. Run capture again.")
+        return 2
+    if not calibrate_after:
+        _info(f"Next: python camcal.py calibrate {out_dir}")
+        return 0
+    outcome = run_calibration(cfg, out_dir)
+    print(outcome.summary, end="")
+    return 0
+
+
+def run_record(cfg: Dict[str, Any], device: Any, out_path: Optional[str], show_window: bool = True,
+               limit_frames: Optional[int] = None) -> int:
+    """Plain video recording (MJPG .avi) with a live board/coverage overlay."""
+    a, b = cfg["advanced"], cfg["board"]
+    cap, first, live, src_fps = open_camera(device, a["record_width"], a["record_height"])
+    H, W = first.shape[:2]
+    frames = [first]
+    if live:  # measure the real frame rate; the requested one is often ignored
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 1.0 and len(frames) < 120:
+            ok, f = cap.read()
+            if not ok:
+                break
+            frames.append(f)
+        el = time.monotonic() - t0
+        fps = (len(frames) - 1) / el if el > 0 and len(frames) > 1 else 30.0
+    else:
+        fps = src_fps
+    fps = float(min(120.0, max(1.0, round(fps, 2))))
+    out = Path(out_path) if out_path else Path("captures") / f"{cfg['camera_name']}_{cio.run_stamp()}.avi"
+    if out.suffix.lower() != ".avi":
+        out = out.with_suffix(".avi")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*"MJPG"), fps, (W, H))
+    if not writer.isOpened():
+        cap.release()
+        raise InputError(f"Could not create {out}. Check the folder is writable.")
+    _info(f"Recording {W}x{H} at {fps:g} fps to {out}. Press Q to stop.")
+    counts = np.zeros((GRID_ROWS, GRID_COLS), np.int64)
+    n = 0
+    win = "camcal record"
+    last_corners = None
+    try:
+        for f in frames:
+            writer.write(f)
+            n += 1
+        while True:
+            if limit_frames and n >= limit_frames:
+                break
+            ok, f = cap.read()
+            if not ok or f is None:
+                break
+            writer.write(f)
+            n += 1
+            if n % 3 == 0:
+                last_corners = detect_board_fast(_to_gray(f), b["cols"], b["rows"])
+                if last_corners is not None:
+                    counts += cell_frame_counts([last_corners], W, H)
+            if show_window:
+                img = f.copy()
+                _draw_grid(img, counts // 5)
+                if last_corners is not None:
+                    cv2.drawChessboardCorners(img, (b["cols"], b["rows"]), last_corners.reshape(-1, 1, 2).astype(np.float32), True)
+                _put_text(img, f"REC {n / fps:5.1f} s   Q to stop", (12, 30), (80, 80, 255))
+                cv2.imshow(win, img)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
+                    break
+    finally:
+        cap.release()
+        writer.release()
+        if show_window:
+            cv2.destroyAllWindows()
+            cv2.waitKey(1)
+    if not out.is_file() or out.stat().st_size == 0:
+        raise InputError(f"The video file {out} is empty; the camera or codec failed.")
+    _info(f"Saved {n} frames ({n / fps:.1f} s) to {out}")
+    _info(f"Next: python camcal.py calibrate {out}")
+    return 0
+
+
+# --------------------------------------------------------------------------- printable board
+PAPER_MM = {"letter": (279.4, 215.9), "a4": (297.0, 210.0)}
+
+
+def make_board(cols: int, rows: int, square_mm: Optional[float], paper: str, out: Optional[str]) -> Tuple[Path, Path, float]:
+    """Write a print-ready checkerboard (PDF + PNG). Returns (pdf, png, square_mm)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    pw, ph = PAPER_MM[paper]
+    if rows > cols:
+        pw, ph = ph, pw
+    margin, footer = 15.0, 12.0
+    nx, ny = cols + 1, rows + 1
+    fit = math.floor(min((pw - 2 * margin) / nx, (ph - 2 * margin - footer) / ny))
+    if fit < 5:
+        raise ConfigError(f"A {cols}x{rows} board does not fit on {paper} paper.")
+    if square_mm is None:
+        sq = float(fit)
+    else:
+        sq = float(square_mm)
+        if sq > fit:
+            raise ConfigError(f"{sq:g} mm squares do not fit on {paper} paper; the largest that fits is {fit} mm.")
+    bw, bh = nx * sq, ny * sq
+    x0, y0 = (pw - bw) / 2, margin + (ph - 2 * margin - footer - bh) / 2
+    fig = plt.figure(figsize=(pw / 25.4, ph / 25.4))
+    ax = fig.add_axes((0, 0, 1, 1))
+    ax.set_xlim(0, pw)
+    ax.set_ylim(ph, 0)
+    ax.axis("off")
+    for j in range(ny):
+        for i in range(nx):
+            if (i + j) % 2 == 0:
+                ax.add_patch(plt.Rectangle((x0 + i * sq, y0 + j * sq), sq, sq, color="black", linewidth=0))
+    check = 10 * sq if nx >= 10 else (nx - 1) * sq
+    ax.text(pw / 2, ph - margin, f"camcal board: {cols}x{rows} inner corners, {sq:g} mm squares.  Print at 100% "
+            f"(Actual size). Check: {check / sq:.0f} squares should measure {check:g} mm.  "
+            f"Use --board {cols}x{rows} --square {sq / 1000:g}",
+            ha="center", va="center", fontsize=7, color="#444444")
+    out_base = Path(out) if out else Path(f"board_{cols}x{rows}_{sq:g}mm_{paper}")
+    pdf = out_base.with_suffix(".pdf")
+    png = out_base.with_suffix(".png")
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(pdf)
+    fig.savefig(png, dpi=200)
+    plt.close(fig)
+    return pdf, png, sq
+
+
+# --------------------------------------------------------------------------- inspect
+def find_latest_calibration(cfg: Dict[str, Any]) -> Path:
+    root = Path(cfg["output_dir"])
+    own = root / cfg["camera_name"] / "latest.yaml"
+    if own.is_file():
+        return own
+    cands = sorted(root.glob("*/latest.yaml"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if cands:
+        return cands[0]
+    raise InputError(f"No calibration found in {root}. Run `python camcal.py capture` or `calibrate` first.")
+
+
+def run_inspect(cfg: Dict[str, Any], path: Optional[str], image: Optional[str], balance: float, fov_scale: float) -> str:
+    p = Path(path) if path else find_latest_calibration(cfg)
+    calib = cio.load_calibration(p)
+    K, D = calib.K, calib.D
+    fov = cio.field_of_view(calib)
+    lines = [
+        f"Calibration   {p}",
+        f"Camera        {calib.camera_name}  ({calib.image_width}x{calib.image_height})",
+        f"Model         {calib.model}" + (f"  ({calib.metadata['model_selected_by']})" if calib.metadata.get("model_selected_by") else ""),
+        f"fx, fy        {K[0, 0]:.2f}, {K[1, 1]:.2f} px",
+        f"cx, cy        {K[0, 2]:.2f}, {K[1, 2]:.2f} px",
+        "Distortion    " + ", ".join(f"{v:.6g}" for v in np.asarray(D).ravel()),
+        "Field of view " + ", ".join(f"{k} {v:.1f} deg" for k, v in fov.items() if math.isfinite(v)),
+    ]
+    if calib.validation_rms is not None:
+        lines.append(f"Held-out RMS  {calib.validation_rms:.3f} px")
+    if calib.reprojection_error_rms is not None:
+        lines.append(f"Fit RMS       {calib.reprojection_error_rms:.3f} px")
+    if calib.images_used is not None:
+        lines.append(f"Frames used   {calib.images_used}")
+    for k in ("board", "created", "opencv_version", "source"):
+        if k in calib.metadata:
+            lines.append(f"{k.replace('_', ' ').capitalize():<13} {calib.metadata[k]}")
+    if image:
+        img = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        if img is None:
+            raise InputError(f"Could not read image {image}")
+        und = cio.Undistorter(calib, balance=balance, fov_scale=fov_scale).undistort(img)
+        gap = np.full((img.shape[0], 12, 3), 255, np.uint8)
+        outp = p.parent / f"undistorted_{Path(image).stem}.png"
+        cv2.imwrite(str(outp), np.hstack([img, gap, und]))
+        lines.append(f"Preview       {outp}  (original left, undistorted right)")
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------- CLI
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # bad arguments exit 1 (not argparse's 2)
+        self.print_usage(sys.stderr)
+        self.exit(1, f"Error: {message}\n")
+
+
+def _parse_board(s: str) -> Tuple[int, int]:
+    m = re.fullmatch(r"\s*(\d+)\s*[xX×*,]\s*(\d+)\s*", str(s))
+    if not m:
+        raise ConfigError(f"--board must look like 10x7 (inner corners across x down), got {s!r}.")
+    return int(m.group(1)), int(m.group(2))
+
+
+def overrides_from_args(args: argparse.Namespace) -> Dict[str, Any]:
+    o: Dict[str, Any] = {}
+    if getattr(args, "board", None):
+        o["board.cols"], o["board.rows"] = _parse_board(args.board)
+    mapping = {
+        "square": "board.square_size_m",
+        "camera_name": "camera_name",
+        "output_dir": "output_dir",
+        "model": "model",
+        "max_frames": "advanced.max_frames",
+        "detector": "advanced.detector",
+        "max_edge_width": "advanced.max_edge_width_px",
+        "stride": "advanced.frame_stride",
+        "workers": "advanced.workers",
+    }
+    for attr, key in mapping.items():
+        v = getattr(args, attr, None)
+        if v is not None:
+            o[key] = v
+    return o
+
+
+def _add_settings(p: argparse.ArgumentParser, solver: bool = True) -> None:
+    g = p.add_argument_group("settings (override config.yaml)")
+    g.add_argument("--config", help="config file (default: ./config.yaml, then the one next to camcal.py)")
+    g.add_argument("--board", metavar="COLSxROWS", help="INNER corners across x down, e.g. 10x7 (squares minus 1)")
+    g.add_argument("--square", metavar="METERS", help="square size in meters, e.g. 0.024 (optional; K and D do not need it)")
+    g.add_argument("--camera-name", dest="camera_name", help="name for the output folder")
+    g.add_argument("--output-dir", dest="output_dir", help="where results go (default ./calib_out)")
+    if solver:
+        g.add_argument("--model", help="auto (default), plumb_bob, rational_polynomial or equidistant (fisheye)")
+        g.add_argument("--max-frames", dest="max_frames", help="most frames used in a fit (default 60)")
+        g.add_argument("--max-edge-width", dest="max_edge_width", metavar="PX",
+                       help="reject boards blurrier than this (default 4.0; 'none' turns the check off)")
+        g.add_argument("--detector", help="classic (default) or sb")
+        g.add_argument("--stride", help="video: analyse every Nth frame (default: about 8 per second)")
+        g.add_argument("--workers", help="parallel detection threads (default: CPU count, max 8)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    fmt = argparse.RawDescriptionHelpFormatter
+    p = _Parser(
+        prog="camcal",
+        description="Camera calibration in one command. Start with `capture`, or `calibrate` a video you already have.",
+        formatter_class=fmt,
+        epilog=(
+            "everyday commands:\n"
+            "  capture     guided capture with live feedback, then calibrates (easiest)\n"
+            "  calibrate   calibrate from a video file or a folder of images\n"
+            "  inspect     show a calibration (the latest one by default)\n"
+            "  record      record a plain video with a live overlay\n"
+            "  board       make a printable checkerboard (PDF + PNG)\n"
+            "advanced:\n"
+            "  sweep       how many frames are enough? (plot; writes no calibration)\n\n"
+            "example:\n"
+            "  python camcal.py capture --board 10x7\n"
+        ),
+    )
+    p.add_argument("--version", action="version", version=f"camcal {CAMCAL_VERSION} (OpenCV {cv2.__version__})")
+    sub = p.add_subparsers(dest="command", metavar="command", parser_class=_Parser)
+
+    s = sub.add_parser("capture", help="guided capture, then calibrate (easiest)", formatter_class=fmt,
+                       description="Opens the camera, tells you where to hold the board, saves sharp new views "
+                                   "automatically, then calibrates.",
+                       epilog="example:\n  python camcal.py capture --board 10x7")
+    s.add_argument("--device", help="camera number (default 0) or a video file to replay")
+    s.add_argument("--width", type=int, help="requested width (default 1280)")
+    s.add_argument("--height", type=int, help="requested height (default 720)")
+    s.add_argument("--no-calibrate", action="store_true", help="only save the views")
+    s.add_argument("--no-mirror", action="store_true",
+                   help="do not mirror the preview (use when the camera faces away from you)")
+    s.add_argument("--no-window", action="store_true", help="no preview window (for testing with a video file)")
+    s.add_argument("--limit-frames", type=int, help=argparse.SUPPRESS)
+    _add_settings(s)
+
+    s = sub.add_parser("calibrate", help="calibrate from a video or image folder", formatter_class=fmt,
+                       description="Finds the board in every frame, picks the most varied views, fits the lens model, "
+                                   "checks it on held-out frames and prints a plain-English verdict.",
+                       epilog="example:\n  python camcal.py calibrate video/run.avi --board 10x7")
+    s.add_argument("source", help="video file or folder of images")
+    s.add_argument("--no-cache", action="store_true", help="re-scan the video even if detections were saved before")
+    s.add_argument("--no-report", action="store_true", help="skip report.png")
+    _add_settings(s)
+
+    s = sub.add_parser("inspect", help="show a calibration", formatter_class=fmt,
+                       description="Prints K, D, field of view and accuracy. With --image, writes an undistorted preview "
+                                   "next to the calibration file.",
+                       epilog="example:\n  python camcal.py inspect --image some_photo.png")
+    s.add_argument("calibration", nargs="?", help="calibration YAML (default: the latest)")
+    s.add_argument("--image", help="also undistort this image")
+    s.add_argument("--balance", type=float, default=0.0, help="0 = crop to valid pixels (default), 1 = keep everything")
+    s.add_argument("--fov-scale", dest="fov_scale", type=float, default=1.0, help="fisheye only: >1 zooms out")
+    _add_settings(s, solver=False)
+
+    s = sub.add_parser("record", help="record a plain video", formatter_class=fmt,
+                       description="Records an MJPG .avi with a live board and coverage overlay. "
+                                   "Most people should use `capture` instead.",
+                       epilog="example:\n  python camcal.py record --board 10x7")
+    s.add_argument("--device", help="camera number (default 0)")
+    s.add_argument("--width", type=int, help="requested width (default 1280)")
+    s.add_argument("--height", type=int, help="requested height (default 720)")
+    s.add_argument("--out", help="output .avi (default captures/<camera_name>_<time>.avi)")
+    s.add_argument("--no-window", action="store_true", help="no preview window")
+    s.add_argument("--limit-frames", type=int, help=argparse.SUPPRESS)
+    _add_settings(s, solver=False)
+
+    s = sub.add_parser("board", help="make a printable checkerboard", formatter_class=fmt,
+                       description="Writes a PDF and PNG checkerboard that fits the paper. Print at 100% (Actual size).",
+                       epilog="example:\n  python camcal.py board --board 10x7 --paper letter")
+    s.add_argument("--square-mm", dest="square_mm", type=float, help="square size in mm (default: largest that fits)")
+    s.add_argument("--paper", choices=sorted(PAPER_MM), default="letter")
+    s.add_argument("--out", help="output name without extension")
+    _add_settings(s, solver=False)
+
+    s = sub.add_parser("sweep", help="advanced: how many frames are enough?", formatter_class=fmt,
+                       description="Fits with 5, 10, 15... frames and plots training vs held-out error. "
+                                   "Diagnostic only: writes no calibration file.",
+                       epilog="example:\n  python camcal.py sweep video/run.avi --board 10x7")
+    s.add_argument("source", help="video file or folder of images")
+    s.add_argument("--no-cache", action="store_true", help="re-scan instead of using saved detections")
+    _add_settings(s)
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
+    try:
+        cfg, _cfg_path = cio.load_config(args.config, overrides_from_args(args))
+        a = cfg["advanced"]
+        if args.command in ("capture", "record"):
+            if args.width:
+                a["record_width"] = args.width
+            if args.height:
+                a["record_height"] = args.height
+            device = args.device if args.device is not None else a["record_device"]
+            if args.command == "capture":
+                return run_capture(cfg, device, show_window=not args.no_window,
+                                   calibrate_after=not args.no_calibrate, limit_frames=args.limit_frames,
+                                   mirror=not args.no_mirror)
+            return run_record(cfg, device, args.out, show_window=not args.no_window, limit_frames=args.limit_frames)
+        if args.command == "calibrate":
+            outcome = run_calibration(cfg, args.source, use_cache=not args.no_cache, make_report=not args.no_report)
+            print(outcome.summary, end="")
+            return 0
+        if args.command == "sweep":
+            _d, _rec, text = run_sweep(cfg, args.source, use_cache=not args.no_cache)
+            print(text, end="")
+            return 0
+        if args.command == "inspect":
+            print(run_inspect(cfg, args.calibration, args.image, args.balance, args.fov_scale), end="")
+            return 0
+        if args.command == "board":
+            b = cfg["board"]
+            pdf, png, sq = make_board(b["cols"], b["rows"], args.square_mm, args.paper, args.out)
+            print(f"Wrote {pdf} and {png}: {b['cols']}x{b['rows']} inner corners, {sq:g} mm squares.")
+            print("Print the PDF at 100% (Actual size), then measure 10 squares with a ruler to confirm the size.")
+            print("Tape it to something rigid and flat (a clipboard or foam board).")
+            return 0
+    except CamcalError as e:
+        _err(f"Error: {e}")
+        return e.exit_code
+    except KeyboardInterrupt:
+        _err("Stopped.")
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
