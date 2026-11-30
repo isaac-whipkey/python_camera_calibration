@@ -411,6 +411,112 @@ def test_10e_missing_camera_gives_clear_error(capsys):
     assert code == 1 and "camera" in capsys.readouterr().err.lower()
 
 
+# --------------------------------------------------------------------------- regression tests from the review
+def test_r1_randomly_numbered_photos_get_a_random_split(tmp_path):
+    src = tmp_path / "imgs"
+    render_views(src, 3, COLS, ROWS, seed=12)
+    rng = np.random.default_rng(0)
+    for p in sorted(src.glob("*.png")):
+        p.rename(src / f"shot_{rng.integers(10**8, 10**9)}.png")
+    assert not cio.FrameSource(src).ordered
+    for k, p in enumerate(sorted(src.glob("*.png"))):
+        p.rename(src / f"frame_{k * 3:04d}.png")
+    fs = cio.FrameSource(src)
+    assert fs.ordered and "consecutive video frames" in fs.timing_note
+
+
+def test_r2_config_errors_name_their_source(tmp_path, capsys):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("model: auto\n")
+    assert cc.main(["calibrate", str(tmp_path), "--config", str(cfg), "--model", "fishy"]) == 1
+    assert "Command-line option" in capsys.readouterr().err
+    cfg.write_text("model: fishy\n")
+    assert cc.main(["calibrate", str(tmp_path), "--config", str(cfg)]) == 1
+    assert str(cfg) in capsys.readouterr().err
+
+
+def test_r3_auto_words_and_home_dir():
+    cfg, _ = cio.load_config(None, {"advanced.max_edge_width_px": "auto", "advanced.frame_stride": "auto",
+                                    "output_dir": "~/somewhere"})
+    assert cfg["advanced"]["max_edge_width_px"] == 4.0 and cfg["advanced"]["frame_stride"] is None
+    assert cfg["output_dir"] == str(Path("~/somewhere").expanduser())
+
+
+def test_r4_failed_refit_during_pruning_keeps_last_good_fit(monkeypatch):
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=30, seed=13)
+    views[4] = views[4] + 20.0  # one obvious outlier, so pruning tries a refit
+    real = cc.fit_model
+    calls = {"n": 0}
+
+    def flaky(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise cv2.error("simulated")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(cc, "fit_model", flaky)
+    sf = cc.fit_with_pruning("plumb_bob", dataset(views), list(range(30)), 60)
+    assert len(sf.selected) == 30 and sf.pruned == []
+
+
+def _synthetic_video(path, n_views=24, hold=12, size=(640, 480)):
+    """A video that shows each synthetic board pose still for `hold` frames."""
+    tmp = path.parent / "views_for_video"
+    render_views(tmp, n_views, COLS, ROWS, size=size, seed=21)
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 24.0, size)
+    for p in sorted(tmp.glob("*.png")):
+        img = cv2.imread(str(p))
+        for _ in range(hold):
+            vw.write(img)
+    vw.release()
+    return path
+
+
+def test_r5_capture_saves_still_views_and_calibrates_all_of_them(tmp_path, monkeypatch):
+    video = _synthetic_video(tmp_path / "poses.avi")
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+
+    def fake_calibration(cfg, src, *a, **kw):
+        seen["stride"] = cfg["advanced"]["frame_stride"]
+        seen["src"] = Path(src)
+
+        class O:
+            summary = "fake summary\n"
+
+        return O()
+
+    monkeypatch.setattr(cc, "run_calibration", fake_calibration)
+    code = cc.main(["capture", "--device", str(video), "--no-window", "--board", f"{COLS}x{ROWS}",
+                    "--stride", "3", "--camera-name", "synth"])
+    assert code == 0
+    views = sorted(seen["src"].glob("view_*.png"))
+    assert len(views) >= 20  # one per distinct pose (24 poses, each held still)
+    assert seen["stride"] is None  # a configured video stride must not thin out captured views
+
+
+def test_r6_capture_hints_when_no_board_is_ever_seen(tmp_path):
+    s = cc.CaptureSession(COLS, ROWS, (640, 480), tmp_path / "c", 4.0)
+    blank = np.full((480, 640, 3), 128, np.uint8)
+    assert "Show the whole board" in s.process(blank, 0.0)["status"]
+    assert "Is --board right?" in s.process(blank, 9.0)["status"]
+
+
+def test_r7_no_display_gives_a_clear_error(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    assert cc.main(["capture", "--device", "0"]) == 1
+    assert "No display found" in capsys.readouterr().err
+
+
+def test_r8_board_uses_configured_square(tmp_path, capsys):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("board:\n  cols: 9\n  rows: 6\n  square_size_m: 0.02\n")
+    assert cc.main(["board", "--config", str(cfg), "--out", str(tmp_path / "b")]) == 0
+    assert "20 mm squares" in capsys.readouterr().out
+
+
 # --------------------------------------------------------------------------- extras
 def test_board_pdf_is_detectable(tmp_path):
     pdf, png, sq = cc.make_board(COLS, ROWS, None, "letter", str(tmp_path / "board"))

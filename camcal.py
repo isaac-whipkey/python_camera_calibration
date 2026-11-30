@@ -78,6 +78,7 @@ CAPTURE_NOVELTY = 0.10  # pose-feature distance a new view must have from every 
 CAPTURE_STILL_PX = 2.0  # mean corner motion per frame below which the board counts as still
 CAPTURE_MIN_GAP_S = 0.3
 LIVE_DETECT_WIDTH = 800
+DETECT_VERSION = 2  # bump when corner detection changes, so saved detections are not reused
 
 CLASSIC_FLAGS = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
 SB_FLAGS = cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_ACCURACY
@@ -320,7 +321,7 @@ def suggest_board_size(
         if img is None:
             continue
         gray = _to_gray(img)
-        s = min(1.0, 640.0 / gray.shape[1])
+        s = min(1.0, float(LIVE_DETECT_WIDTH) / gray.shape[1])
         if s < 1:
             gray = cv2.resize(gray, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
         for size in sizes:
@@ -626,8 +627,13 @@ def fit_with_pruning(model: str, ds: Dataset, pool: Sequence[int], max_frames: i
             j = int(np.argmax(e))
             if e[j] <= thr:
                 break
-            pruned.append(sel.pop(j))
-            fit = fit_model(model, ds, sel)
+            trial = sel[:j] + sel[j + 1:]
+            try:
+                new_fit = fit_model(model, ds, trial)
+            except (cv2.error, np.linalg.LinAlgError, CalibrationFailed):
+                break  # keep the last good fit
+            pruned.append(sel[j])
+            fit = new_fit
             pruned += [p for p in fit.ill_conditioned if p not in pruned]
             sel = list(fit.used)
             dropped += 1
@@ -639,7 +645,11 @@ def fit_with_pruning(model: str, ds: Dataset, pool: Sequence[int], max_frames: i
         if remaining and need > 0:
             extra = farthest_point_sample(ds.F, remaining, need, selected=sel)
             if extra:
-                fit = fit_model(model, ds, sel + extra)
+                try:
+                    new_fit = fit_model(model, ds, sel + extra)
+                except (cv2.error, np.linalg.LinAlgError, CalibrationFailed):
+                    break
+                fit = new_fit
                 pruned += [p for p in fit.ill_conditioned if p not in pruned]
                 sel = list(fit.used)
     lost_mask = cells_before & ~occupied_cells(ds, sel)
@@ -801,9 +811,11 @@ def choose_model(requested: str, ds: Dataset, split: Split, max_frames: int, log
             gain = 100.0 * (1 - eq.score / pb.score)
             return eq, f"auto: {gain:.1f}% lower {what} RMS than plumb_bob", cands
         worse = 100.0 * (eq.score / pb.score - 1)
-        if worse >= 0:
+        if abs(worse) < 0.5:
+            return pb, "auto: both lens models fit equally well, so the simpler plumb_bob was kept", cands
+        if worse > 0:
             return pb, f"auto: equidistant was {worse:.1f}% worse", cands
-        return pb, f"auto: equidistant was only {-worse:.1f}% better", cands
+        return pb, f"auto: equidistant was only {-worse:.1f}% better, so the simpler plumb_bob was kept", cands
     if pb.ok:
         return pb, f"auto: equidistant rejected ({'; '.join(eq.problems)})", cands
     if eq.ok:
@@ -866,6 +878,7 @@ def load_or_detect(cfg: Dict[str, Any], source: cio.FrameSource, use_cache: bool
         "detector": a["detector"],
         "stride": source.stride,
         "opencv": cio.opencv_version(),
+        "detect_version": DETECT_VERSION,
     }
     cache_key = json.dumps(key_src, sort_keys=True)
     if use_cache:
@@ -1038,6 +1051,8 @@ def run_calibration(
     lines.append(f"Model         {model}  ({reason})")
     if winner.val_rms is not None:
         lines.append(f"Held-out RMS  {winner.val_rms:.2f} px  -> {rms_grade:<5} (GOOD < {RMS_GOOD}, OK {RMS_GOOD}-{RMS_OK}, POOR > {RMS_OK})")
+        if winner.n_val < len(split.val):
+            lines.append(f"  (measured on {winner.n_val} of {len(split.val)} held-out frames; the rest could not be posed)")
     else:
         lines.append(f"Training RMS  {fit.rms:.2f} px  -> {rms_grade:<5} (no frames held out; this number is optimistic)")
     lines.append(f"Coverage      {coverage:.0%} of image grid -> {cov_grade}")
@@ -1109,7 +1124,7 @@ def run_calibration(
 
     if make_report:
         try:
-            idx = ds.sharpest(final.selected)
+            idx = _preview_index(ds, final.selected)
             raw = source.read_frame(ds.dets[idx].index)
             save_report_png(run_dir / "report.png", ds, final, cell_counts, coverage, result, raw)
         except Exception as e:  # the report is a nice-to-have; never fail the run for it
@@ -1119,12 +1134,29 @@ def run_calibration(
                       None if stability is None else stability["stable"])
 
 
+def _preview_index(ds: Dataset, positions: Sequence[int]) -> int:
+    """A sharp view whose board is far from the image center (shows the correction best)."""
+    pos = list(positions)
+    W, H = ds.image_size
+    sharp_half = [p for p in pos if ds.edge[p] <= np.median(ds.edge[pos])] or pos
+    dist = [np.hypot(*(ds.corners(p).mean(axis=0) - [W / 2.0, H / 2.0])) for p in sharp_half]
+    return sharp_half[int(np.argmax(dist))]
+
+
+def _pyplot() -> Any:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        raise InputError("This needs matplotlib: pip install matplotlib") from None
+    return plt
+
+
 def save_report_png(path: Path, ds: Dataset, final: SelectedFit, cell_counts: np.ndarray, coverage: float,
                     calib: CalibrationResult, raw: Optional[np.ndarray]) -> None:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    plt = _pyplot()
 
     W, H = ds.image_size
     fig, axes = plt.subplots(1, 3, figsize=(18, 5.4), gridspec_kw={"width_ratios": [1.0, 0.9, 1.6]})
@@ -1248,10 +1280,7 @@ def run_sweep(cfg: Dict[str, Any], source_path: os.PathLike, use_cache: bool = T
 
 
 def _plot_sweep(path: Path, rows: List[tuple], rec: int, model: str) -> None:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    plt = _pyplot()
 
     n = [r[0] for r in rows]
     fig, ax = plt.subplots(figsize=(8, 4.5))
@@ -1306,6 +1335,11 @@ def open_camera(device: Any, width: int, height: int) -> Tuple[Any, np.ndarray, 
         except cv2.error:
             pass
     ok, first = cap.read()
+    tries = 0
+    while (not ok or first is None) and not is_file and tries < 30:  # webcams often need a moment to start
+        time.sleep(0.1)
+        ok, first = cap.read()
+        tries += 1
     if not ok or first is None:
         cap.release()
         raise InputError(f"Camera {device} opened but sent no image." + ("" if is_file else _mac_camera_hint()))
@@ -1313,6 +1347,48 @@ def open_camera(device: Any, width: int, height: int) -> Tuple[Any, np.ndarray, 
     if not math.isfinite(fps) or fps <= 0 or fps > 1000:
         fps = 30.0
     return cap, first, not is_file, fps
+
+
+NO_WINDOW_HELP = (
+    "This OpenCV build cannot open windows (probably opencv-python-headless). Fix: "
+    "pip uninstall -y opencv-python-headless opencv-python && pip install opencv-python. "
+    "Or add --no-window."
+)
+
+
+def _check_display() -> None:
+    """Fail with a clear message instead of letting a GUI toolkit abort the process."""
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise InputError("No display found (over SSH?). Run this on the computer with the camera, or add --no-window.")
+
+
+def _gui_error(e: Exception) -> Exception:
+    msg = str(e).lower()
+    if "not implemented" in msg or "gui" in msg or "window" in msg:
+        return InputError(NO_WINDOW_HELP)
+    return e
+
+
+def _show(win: str, img: np.ndarray) -> None:
+    try:
+        cv2.imshow(win, img)
+    except cv2.error as e:
+        raise _gui_error(e) from None
+
+
+def _wait_key(ms: int = 1) -> int:
+    try:
+        return cv2.waitKey(ms) & 0xFF
+    except cv2.error as e:
+        raise _gui_error(e) from None
+
+
+def _close_windows() -> None:
+    try:
+        cv2.destroyAllWindows()
+        cv2.waitKey(1)
+    except cv2.error:
+        pass
 
 
 def _put_text(img: np.ndarray, text: str, org: Tuple[int, int], color: Tuple[int, int, int] = BGR_WHITE,
@@ -1359,8 +1435,7 @@ class CaptureSession:
                  max_edge_width: Optional[float], goal: int = CAPTURE_GOAL, cap: int = CAPTURE_MAX):
         self.cols, self.rows = cols, rows
         self.W, self.H = image_size
-        self.out_dir = Path(out_dir)
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.out_dir = Path(out_dir)  # created when the first view is saved
         self.max_edge = max_edge_width
         self.goal, self.cap = goal, cap
         self.obj = make_object_points(cols, rows, 1.0)
@@ -1373,6 +1448,9 @@ class CaptureSession:
         self.times: Dict[str, float] = {}
         self.prev: Optional[np.ndarray] = None
         self.last_save_t = -1e9
+        self.still_px = CAPTURE_STILL_PX * max(1.0, self.W / 1280.0)  # scale with resolution
+        self.first_t: Optional[float] = None
+        self.ever_seen = False
 
     @property
     def n_saved(self) -> int:
@@ -1427,10 +1505,17 @@ class CaptureSession:
         gray = _to_gray(bgr)
         corners = detect_board_fast(gray, self.cols, self.rows)
         state: Dict[str, Any] = {"corners": corners, "saved": False, "edge": None, "tilt": None}
+        if self.first_t is None:
+            self.first_t = t
         if corners is None:
             self.prev = None
-            state["status"] = "Show the whole board to the camera"
+            if not self.ever_seen and t - self.first_t > 8.0:
+                state["status"] = (f"No {self.cols}x{self.rows} board seen yet. Is --board right? "
+                                   "Count INNER corners (squares minus 1).")
+            else:
+                state["status"] = "Show the whole board to the camera"
             return state
+        self.ever_seen = True
         motion = None
         if self.prev is not None:
             motion = float(np.mean(np.linalg.norm(corners - self.prev, axis=1)))
@@ -1440,7 +1525,7 @@ class CaptureSession:
         tilt = self._tilt_deg(corners)
         state.update(edge=edge, tilt=tilt, motion=motion)
         sharp = self.max_edge is None or edge is None or edge <= self.max_edge
-        still = motion is not None and motion <= CAPTURE_STILL_PX
+        still = motion is not None and motion <= self.still_px
         novel = not self.feats or float(np.min(np.linalg.norm(np.stack(self.feats) - feat, axis=1))) >= CAPTURE_NOVELTY
         if not force:
             if not sharp:
@@ -1456,7 +1541,9 @@ class CaptureSession:
                 state["status"] = "Hold still..."
                 return state
         name = f"view_{self.n_saved + 1:03d}.png"
-        cv2.imwrite(str(self.out_dir / name), bgr)  # lossless PNG
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(str(self.out_dir / name), bgr):  # lossless PNG
+            raise InputError(f"Could not write {self.out_dir / name}. Check the folder is writable.")
         self.feats.append(feat)
         self.tilted.append(tilt >= TILT_DEG)
         self.corner_sets.append(corners)
@@ -1467,7 +1554,8 @@ class CaptureSession:
         return state
 
     def write_timestamps(self) -> None:
-        (self.out_dir / cio.TIMESTAMPS_FILE).write_text(json.dumps(self.times, indent=1), encoding="utf-8")
+        if self.times:
+            (self.out_dir / cio.TIMESTAMPS_FILE).write_text(json.dumps(self.times, indent=1), encoding="utf-8")
 
     def draw(self, frame: np.ndarray, state: Dict[str, Any], mirror: bool = False) -> np.ndarray:
         """Preview with overlay. mirror=True flips the display like a selfie camera (saved views are not flipped)."""
@@ -1515,6 +1603,8 @@ class CaptureSession:
 def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, calibrate_after: bool = True,
                 limit_frames: Optional[int] = None, mirror: bool = True) -> int:
     a, b = cfg["advanced"], cfg["board"]
+    if show_window:
+        _check_display()
     cap, first, live, src_fps = open_camera(device, a["record_width"], a["record_height"])
     H, W = first.shape[:2]
     out_dir = Path("captures") / f"{cfg['camera_name']}_{cio.run_stamp()}"
@@ -1530,8 +1620,8 @@ def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, cali
         while True:
             t = (time.monotonic() - t0) if live else k / src_fps
             force = False
-            if show_window:
-                key = cv2.waitKey(1) & 0xFF
+            if show_window and k > 0:
+                key = _wait_key(1)
                 if key == 27:
                     aborted = True
                     break
@@ -1542,7 +1632,7 @@ def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, cali
             if state["saved"] and not show_window and session.n_saved % 10 == 0:
                 _info(f"  {session.n_saved} views saved, coverage {session.coverage():.0%}, tilted {session.tilt_share():.0%}")
             if show_window:
-                cv2.imshow(win, session.draw(frame, state, mirror))
+                _show(win, session.draw(frame, state, mirror))
                 try:
                     if k > 2 and cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
                         break
@@ -1551,8 +1641,8 @@ def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, cali
             if session.done:
                 if show_window:
                     done_img = session.draw(frame, dict(state, status="Done! Calibrating..."), mirror)
-                    cv2.imshow(win, done_img)
-                    cv2.waitKey(800)
+                    _show(win, done_img)
+                    _wait_key(800)
                 break
             k += 1
             if limit_frames and k >= limit_frames:
@@ -1565,9 +1655,11 @@ def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, cali
     finally:
         cap.release()
         if show_window:
-            cv2.destroyAllWindows()
-            cv2.waitKey(1)
+            _close_windows()
     session.write_timestamps()
+    if session.n_saved == 0:
+        _err("No views were saved." + ("" if aborted else " Hold the whole board in view and keep it still for a moment."))
+        return 0 if aborted else 2
     _info(f"Captured {session.n_saved} views (coverage {session.coverage():.0%}, tilted {session.tilt_share():.0%}) in {out_dir}")
     if aborted:
         _info("Cancelled. The saved views are kept; calibrate them later with:")
@@ -1579,7 +1671,8 @@ def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, cali
     if not calibrate_after:
         _info(f"Next: python camcal.py calibrate {out_dir}")
         return 0
-    outcome = run_calibration(cfg, out_dir)
+    cal_cfg = dict(cfg, advanced=dict(cfg["advanced"], frame_stride=None))
+    outcome = run_calibration(cal_cfg, out_dir)
     print(outcome.summary, end="")
     return 0
 
@@ -1588,8 +1681,18 @@ def run_record(cfg: Dict[str, Any], device: Any, out_path: Optional[str], show_w
                limit_frames: Optional[int] = None) -> int:
     """Plain video recording (MJPG .avi) with a live board/coverage overlay."""
     a, b = cfg["advanced"], cfg["board"]
+    if show_window:
+        _check_display()
     cap, first, live, src_fps = open_camera(device, a["record_width"], a["record_height"])
     H, W = first.shape[:2]
+    win = "camcal record"
+    if show_window:
+        try:
+            _show(win, first)
+            _wait_key(1)
+        except CamcalError:
+            cap.release()
+            raise
     frames = [first]
     if live:  # measure the real frame rate; the requested one is often ignored
         t0 = time.monotonic()
@@ -1614,7 +1717,6 @@ def run_record(cfg: Dict[str, Any], device: Any, out_path: Optional[str], show_w
     _info(f"Recording {W}x{H} at {fps:g} fps to {out}. Press Q to stop.")
     counts = np.zeros((GRID_ROWS, GRID_COLS), np.int64)
     n = 0
-    win = "camcal record"
     last_corners = None
     try:
         for f in frames:
@@ -1638,16 +1740,15 @@ def run_record(cfg: Dict[str, Any], device: Any, out_path: Optional[str], show_w
                 if last_corners is not None:
                     cv2.drawChessboardCorners(img, (b["cols"], b["rows"]), last_corners.reshape(-1, 1, 2).astype(np.float32), True)
                 _put_text(img, f"REC {n / fps:5.1f} s   Q to stop", (12, 30), (80, 80, 255))
-                cv2.imshow(win, img)
-                key = cv2.waitKey(1) & 0xFF
+                _show(win, img)
+                key = _wait_key(1)
                 if key in (ord("q"), ord("Q"), 27):
                     break
     finally:
         cap.release()
         writer.release()
         if show_window:
-            cv2.destroyAllWindows()
-            cv2.waitKey(1)
+            _close_windows()
     if not out.is_file() or out.stat().st_size == 0:
         raise InputError(f"The video file {out} is empty; the camera or codec failed.")
     _info(f"Saved {n} frames ({n / fps:.1f} s) to {out}")
@@ -1661,10 +1762,7 @@ PAPER_MM = {"letter": (279.4, 215.9), "a4": (297.0, 210.0)}
 
 def make_board(cols: int, rows: int, square_mm: Optional[float], paper: str, out: Optional[str]) -> Tuple[Path, Path, float]:
     """Write a print-ready checkerboard (PDF + PNG). Returns (pdf, png, square_mm)."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    plt = _pyplot()
 
     pw, ph = PAPER_MM[paper]
     if rows > cols:
@@ -1924,7 +2022,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if args.command == "board":
             b = cfg["board"]
-            pdf, png, sq = make_board(b["cols"], b["rows"], args.square_mm, args.paper, args.out)
+            sq_mm = args.square_mm
+            if sq_mm is None and b["square_size_m"]:
+                sq_mm = round(b["square_size_m"] * 1000.0, 3)
+            pdf, png, sq = make_board(b["cols"], b["rows"], sq_mm, args.paper, args.out)
             print(f"Wrote {pdf} and {png}: {b['cols']}x{b['rows']} inner corners, {sq:g} mm squares.")
             print("Print the PDF at 100% (Actual size), then measure 10 squares with a ruler to confirm the size.")
             print("Tape it to something rigid and flat (a clipboard or foam board).")

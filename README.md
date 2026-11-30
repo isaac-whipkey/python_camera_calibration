@@ -77,7 +77,7 @@ In `capture`, the window shows:
 - a status line: "Hold still...", "Too blurry", "Already have this view: move or tilt the board", or "Saved view N".
 
 It saves a view only when the board is sharp, still and in a new pose. It finishes on its own once all
-three goals are met. Keys: **SPACE** saves the current view anyway, **Q** finishes and calibrates, **ESC**
+three goals are met, and you can press **Q** at any point once you're happy (15 views minimum). Keys: **SPACE** saves the current view anyway, **Q** finishes and calibrates, **ESC**
 cancels (the views are kept). Views go to `captures/<camera_name>_<time>/` as lossless PNGs.
 
 The preview is mirrored like a selfie camera, so moving the board left moves it left on screen. Only the
@@ -193,6 +193,9 @@ The first eight keys are the standard ROS `camera_info` file, so `camera_info_ma
 | Problem | Fix |
 | --- | --- |
 | "No 10x7 board found" | The board size is probably wrong: count inner corners. camcal suggests a size when it can. Also make sure the whole board is in view. |
+| `capture` keeps saying "Hold still..." | Rest your elbows on something, or press SPACE to save the current view anyway. |
+| `capture` says "No 10x7 board seen yet" | The `--board` size is probably wrong (inner corners), or the board is cut off at the frame edge. |
+| "No display found" | You are on SSH or a headless machine. Run `capture` on the computer with the camera, or use `calibrate` on a video. |
 | Camera will not open (macOS) | System Settings -> Privacy & Security -> Camera -> enable your terminal app (Terminal, iTerm, VS Code), then quit and reopen it. |
 | `record` made an empty file | camcal now sizes the file from the camera's real frames and checks the result. If it still fails, try another `--device`. |
 | "Fisheye solver: dropped ill-conditioned view" | One view was too extreme (nearly edge-on). It was removed automatically; nothing to do. |

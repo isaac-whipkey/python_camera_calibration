@@ -102,7 +102,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
 }
 
-_NONE_WORDS = {"none", "null", "off", "auto", ""}
+_NONE_WORDS = {"none", "null", "off", ""}
 
 
 def _is_none_word(v: Any) -> bool:
@@ -110,7 +110,7 @@ def _is_none_word(v: Any) -> bool:
 
 
 def _check_int(key: str, v: Any, lo: int, hi: int, allow_none: bool = False) -> Optional[int]:
-    if allow_none and _is_none_word(v):
+    if allow_none and (_is_none_word(v) or (isinstance(v, str) and v.strip().lower() == "auto")):
         return None
     if isinstance(v, bool) or not isinstance(v, (int, float, str)):
         raise ConfigError(f"{key} must be a whole number between {lo} and {hi} (got {v!r}).")
@@ -211,7 +211,7 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         )
     out["camera_name"] = name
     out["model"] = _check_choice("model", out.get("model", "auto"), MODELS, MODEL_ALIASES)
-    out["output_dir"] = str(out.get("output_dir") or "./calib_out")
+    out["output_dir"] = str(Path(str(out.get("output_dir") or "./calib_out")).expanduser())
 
     b = out["board"]
     b["cols"] = _check_int("board.cols", b.get("cols"), 3, 60)
@@ -231,9 +231,10 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     a = out["advanced"]
     a["detector"] = _check_choice("advanced.detector", a.get("detector", "classic"), DETECTORS)
     a["frame_stride"] = _check_int("advanced.frame_stride", a.get("frame_stride"), 1, 1000, allow_none=True)
-    a["max_edge_width_px"] = _check_float(
-        "advanced.max_edge_width_px", a.get("max_edge_width_px"), 0.0, 100.0, allow_none=True
-    )
+    mew = a.get("max_edge_width_px")
+    if isinstance(mew, str) and mew.strip().lower() in ("auto", "default"):
+        mew = DEFAULT_CONFIG["advanced"]["max_edge_width_px"]
+    a["max_edge_width_px"] = _check_float("advanced.max_edge_width_px", mew, 0.0, 100.0, allow_none=True)
     a["max_frames"] = _check_int("advanced.max_frames", a.get("max_frames", 60), 10, 2000)
     a["workers"] = _check_int("advanced.workers", a.get("workers"), 1, 128, allow_none=True)
     a["yaml_matrix_format"] = _check_choice(
@@ -295,6 +296,11 @@ def load_config(path: Optional[str] = None, overrides: Optional[Dict[str, Any]] 
                 raise ConfigError(f"{cfg_path}: {err}")
         from_file = loaded
     merged = _deep_merge(DEFAULT_CONFIG, from_file)
+    if cfg_path is not None:
+        try:
+            validate_config(merged)
+        except ConfigError as e:
+            raise ConfigError(f"{cfg_path}: {e}") from None
     for dotted, value in (overrides or {}).items():
         node = merged
         parts = dotted.split(".")
@@ -304,8 +310,9 @@ def load_config(path: Optional[str] = None, overrides: Optional[Dict[str, Any]] 
     try:
         return validate_config(merged), cfg_path
     except ConfigError as e:
-        where = f"{cfg_path}: " if cfg_path is not None else ""
-        raise ConfigError(f"{where}{e}") from None
+        if not overrides:
+            raise
+        raise ConfigError(f"Command-line option: {e}") from None
 
 
 # --------------------------------------------------------------------------- calibration files
@@ -599,12 +606,17 @@ class FrameSource:
             for p in files:
                 m = re.findall(r"\d+", p.stem)
                 nums.append(int(m[-1]) if m else None)
-            if all(n is not None for n in nums) and len(set(nums)) == len(nums):
+            consecutive = False
+            if all(n is not None for n in nums) and len(set(nums)) == len(nums) and len(nums) > 1:
+                steps = np.diff(sorted(nums))
+                consecutive = float(np.median(steps)) <= 30 and float(np.max(steps)) <= 300
+            if consecutive:
                 self._times = [n / ASSUMED_FOLDER_FPS for n in nums]
                 self.ordered = True
                 self._numbered = True
                 self.timing_note = (
-                    f"Numbered images: treated as video frames at {ASSUMED_FOLDER_FPS:g} fps for the time-based check."
+                    f"Numbered images were treated as consecutive video frames ({ASSUMED_FOLDER_FPS:g} fps), "
+                    "so neighbouring frames are never split between fitting and checking."
                 )
 
     def _auto_stride(self) -> int:
@@ -752,7 +764,7 @@ def undistort_normalized(points: Any, calib: CalibrationResult) -> np.ndarray:
         except (TypeError, cv2.error):
             out = cv2.fisheye.undistortPoints(pts, K, D)
     elif hasattr(cv2, "undistortPointsIter"):  # OpenCV 4.x
-        out = cv2.undistortPointsIter(pts, K, D, None, None, _POINT_CRITERIA)
+        out = cv2.undistortPointsIter(pts, K, D, np.eye(3), np.eye(3), _POINT_CRITERIA)
     else:
         try:  # OpenCV 5.x
             out = cv2.undistortPoints(pts, K, D, criteria=_POINT_CRITERIA)
