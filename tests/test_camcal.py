@@ -1,0 +1,448 @@
+"""camcal acceptance tests.
+
+    python -m pytest -q                 # everything (about 2-3 minutes)
+    python -m pytest -q -m "not slow"   # skip the real-video tests (~30 s)
+
+The real-video tests use video/1793996228.36232.avi (or $CAMCAL_TEST_VIDEO) and are
+skipped when it is missing.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+import calib_io as cio  # noqa: E402
+import camcal as cc  # noqa: E402
+
+VIDEO = Path(os.environ.get("CAMCAL_TEST_VIDEO", str(REPO / "video" / "1793996228.36232.avi")))
+LEGACY_KB = REPO / "calibrate_kb.yaml"
+LEGACY_MB = REPO / "macbook_calibration.yaml"
+
+W, H = 1280, 720
+COLS, ROWS, SQ = 10, 7, 0.03
+K_TRUE = np.array([[800.0, 0, 640.0], [0, 800.0, 360.0], [0, 0, 1]])
+PB_D = np.array([[-0.12, 0.08, 0.0008, -0.0005, -0.02]])
+EQ_D = np.array([[0.05], [-0.02], [0.01], [-0.004]])
+
+
+# --------------------------------------------------------------------------- helpers
+def synth_views(model, K, D, n=30, seed=0, tilt=(15.0, 50.0), noise=0.1):
+    """Project a 10x7 board in n random tilted poses through the exact forward model."""
+    rng = np.random.default_rng(seed)
+    obj = cc.make_object_points(COLS, ROWS, SQ)
+    center = np.array([(COLS - 1) / 2 * SQ, (ROWS - 1) / 2 * SQ, 0.0])
+    views, poses = [], []
+    Kinv = np.linalg.inv(K)
+    while len(views) < n:
+        ang = math.radians(rng.uniform(*tilt))
+        phi = rng.uniform(0, 2 * math.pi)
+        R = cv2.Rodrigues(np.array([math.cos(phi), math.sin(phi), 0.0]) * ang)[0]
+        R = R @ cv2.Rodrigues(np.array([0.0, 0.0, math.radians(rng.uniform(-30, 30))]))[0]
+        u, v = rng.uniform(0.15 * W, 0.85 * W), rng.uniform(0.15 * H, 0.85 * H)
+        ray = Kinv @ np.array([u, v, 1.0])
+        t = ray / ray[2] * rng.uniform(0.45, 0.9) - R @ center
+        cam = (R @ obj.T).T + t
+        if np.any(cam[:, 2] < 0.1):
+            continue
+        rvec = cv2.Rodrigues(R)[0]
+        pts = cc.project_points(model, obj, rvec, t, K, D)
+        if pts.min() < 5 or pts[:, 0].max() > W - 5 or pts[:, 1].max() > H - 5:
+            continue
+        views.append(pts + rng.normal(0, noise, pts.shape))
+        poses.append((rvec.ravel(), t.ravel()))
+    return obj, views, poses
+
+
+def dataset(views, cols=COLS, rows=ROWS, square=SQ, size=(W, H)):
+    dets = [cc.Detection(k, f"v{k:03d}", float(k), np.asarray(c, float), 1.0) for k, c in enumerate(views)]
+    return cc.Dataset(dets, cols, rows, square, size)
+
+
+def board_image(cols, rows, S=40):
+    nx, ny = cols + 1, rows + 1
+    img = np.full(((ny + 2) * S, (nx + 2) * S), 255, np.uint8)
+    for j in range(ny):
+        for i in range(nx):
+            if (i + j) % 2 == 0:
+                img[(j + 1) * S:(j + 2) * S, (i + 1) * S:(i + 2) * S] = 0
+    return img
+
+
+def render_views(folder, n, cols, rows, size=(640, 480), seed=0, start=0):
+    """Write n synthetic photos of a cols x rows board (inner corners) into folder."""
+    folder.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    w, h = size
+    K = np.array([[500.0, 0, w / 2], [0, 500.0, h / 2], [0, 0, 1]])
+    S, sq = 40, 0.02
+    board = board_image(cols, rows, S)
+    A = np.array([[sq / S, 0, -2 * sq], [0, sq / S, -2 * sq], [0, 0, 1]])
+    bh, bw = board.shape
+    outline = np.array([[0, 0], [bw, 0], [bw, bh], [0, bh]], float)
+    k = 0
+    while k < n:
+        ang = math.radians(rng.uniform(10, 40))
+        phi = rng.uniform(0, 2 * math.pi)
+        R = cv2.Rodrigues(np.array([math.cos(phi), math.sin(phi), 0.0]) * ang)[0]
+        R = R @ cv2.Rodrigues(np.array([0.0, 0.0, math.radians(rng.uniform(-20, 20))]))[0]
+        center = np.array([(cols + 3) * sq / 2 - 2 * sq, (rows + 3) * sq / 2 - 2 * sq, 0.0])
+        u, v = rng.uniform(0.35 * w, 0.65 * w), rng.uniform(0.35 * h, 0.65 * h)
+        ray = np.linalg.inv(K) @ np.array([u, v, 1.0])
+        t = ray / ray[2] * rng.uniform(0.45, 0.65) - R @ center
+        Hm = K @ np.column_stack([R[:, 0], R[:, 1], t]) @ A
+        corners = cv2.perspectiveTransform(outline.reshape(-1, 1, 2), Hm).reshape(-1, 2)
+        if corners.min() < 2 or corners[:, 0].max() > w - 2 or corners[:, 1].max() > h - 2:
+            continue
+        img = cv2.warpPerspective(board, Hm, (w, h), flags=cv2.INTER_LINEAR, borderValue=170)
+        img = cv2.GaussianBlur(img, (3, 3), 0.6)
+        img = np.clip(img.astype(float) + rng.normal(0, 2, img.shape), 0, 255).astype(np.uint8)
+        cv2.imwrite(str(folder / f"view_{start + k:03d}.png"), cv2.cvtColor(img, cv2.COLOR_GRAY2BGR))
+        k += 1
+
+
+def folder_hashes(folder):
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(folder.iterdir()) if p.is_file()}
+
+
+def max_mapping_error(model, K, D, fit, frac=0.1, n=20):
+    """Largest difference (px) between the true and recovered distortion fields on a 20x20 grid.
+
+    Each model maps a pixel to where it would be without distortion (using its own K). This
+    compares what the distortion does, not its coefficients, and is not thrown off by the
+    tiny principal-point differences that board poses absorb.
+    """
+    xs = np.linspace(frac * W, (1 - frac) * W, n)
+    ys = np.linspace(frac * H, (1 - frac) * H, n)
+    grid = np.stack(np.meshgrid(xs, ys), -1).reshape(-1, 2)
+
+    def shift(Km, Dm):
+        c = cio.CalibrationResult("t", W, H, model, Km, cio.normalize_distortion(Dm, model))
+        xy = cio.undistort_normalized(grid, c)
+        und = xy @ Km[:2, :2].T + Km[:2, 2]
+        return und - grid
+
+    return float(np.max(np.linalg.norm(shift(K, D) - shift(fit.K, fit.D), axis=1)))
+
+
+# --------------------------------------------------------------------------- 1. synthetic ground truth
+@pytest.mark.parametrize("model,D", [("plumb_bob", PB_D), ("equidistant", EQ_D)])
+def test_1_synthetic_ground_truth(model, D):
+    _obj, views, _ = synth_views(model, K_TRUE, D, n=30, seed=1)
+    fit = cc.fit_model(model, dataset(views), list(range(len(views))))
+    assert abs(fit.K[0, 0] / K_TRUE[0, 0] - 1) < 0.005
+    assert abs(fit.K[1, 1] / K_TRUE[1, 1] - 1) < 0.005
+    assert abs(fit.K[0, 2] - K_TRUE[0, 2]) < 2.0
+    assert abs(fit.K[1, 2] - K_TRUE[1, 2]) < 2.0
+    assert max_mapping_error(model, K_TRUE, D, fit) < 0.3
+    assert abs(fit.rms - fit.opencv_rms) < 1e-4  # D2: our RMS is OpenCV's RMS
+    assert abs(fit.rms - math.sqrt(2) * 0.1) < 0.03  # sqrt(2) * sigma for 2-D noise
+
+
+# --------------------------------------------------------------------------- 2. D1 regression
+def test_2_fisheye_error_uses_fisheye_projection():
+    obj, views, poses = synth_views("equidistant", K_TRUE, EQ_D, n=12, seed=2, noise=0.0)
+    ds = dataset(views)
+    rv = [p[0] for p in poses]
+    tv = [p[1] for p in poses]
+    sq = cc.squared_errors("equidistant", ds, list(range(12)), K_TRUE, EQ_D, rv, tv)
+    assert math.sqrt(float(np.mean(np.concatenate(sq)))) < 1e-6
+    legacy = []  # the old calbrateSteps.py: pinhole projectPoints with fisheye D
+    for c, r, t in zip(views, rv, tv):
+        p, _ = cv2.projectPoints(obj, r, t, K_TRUE, EQ_D)
+        legacy.append(np.sum((p.reshape(-1, 2) - c) ** 2, axis=1))
+    assert math.sqrt(float(np.mean(np.concatenate(legacy)))) > 1.0
+
+
+# --------------------------------------------------------------------------- 3. outlier pruning
+def test_3_outlier_pruning_drops_only_corrupted_frames():
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=32, seed=3)
+    rng = np.random.default_rng(33)
+    bad = [5, 17]
+    for b in bad:
+        views[b] = views[b] + rng.normal(0, 15 / math.sqrt(2), views[b].shape)  # ~15 px per corner
+    sf = cc.fit_with_pruning("plumb_bob", dataset(views), list(range(len(views))), 60)
+    assert sorted(sf.pruned) == bad
+    assert abs(sf.fit.K[0, 0] / K_TRUE[0, 0] - 1) < 0.005
+    assert abs(sf.fit.K[0, 2] - K_TRUE[0, 2]) < 2.0
+
+
+# --------------------------------------------------------------------------- 4. CHECK_COND recovery
+def _fake_fisheye(fail_message, fail_times=1):
+    real = cv2.fisheye.calibrate
+    state = {"n": 0}
+
+    def fake(op, ip, size, K0, D0, flags=0, criteria=None):
+        if flags & cio.get_calib_flag("CALIB_CHECK_COND") and state["n"] < fail_times:
+            state["n"] += 1
+            raise cv2.error(fail_message)
+        return real(op, ip, size, K0, D0, flags=flags, criteria=criteria)
+
+    return fake
+
+
+def test_4_check_cond_drops_the_named_view(monkeypatch):
+    _obj, views, _ = synth_views("equidistant", K_TRUE, EQ_D, n=20, seed=4)
+    msg = "OpenCV: CALIB_CHECK_COND - Ill-conditioned matrix for input array 3 in function 'CalibrateExtrinsics'"
+    monkeypatch.setattr(cc, "_cv_fisheye_calibrate", _fake_fisheye(msg))
+    fit = cc.fit_model("equidistant", dataset(views), list(range(20)))
+    assert fit.ill_conditioned == [3]
+    assert 3 not in fit.used and len(fit.used) == 19
+    assert any("ill-conditioned" in n for n in fit.notes)
+    assert abs(fit.K[0, 0] / K_TRUE[0, 0] - 1) < 0.01
+
+
+def test_4b_check_cond_without_index_falls_back(monkeypatch):
+    _obj, views, _ = synth_views("equidistant", K_TRUE, EQ_D, n=20, seed=5)
+    monkeypatch.setattr(cc, "_cv_fisheye_calibrate", _fake_fisheye("some other failure", fail_times=1))
+    fit = cc.fit_model("equidistant", dataset(views), list(range(20)))
+    assert len(fit.used) >= 18
+    assert abs(fit.K[0, 0] / K_TRUE[0, 0] - 1) < 0.01
+
+
+# --------------------------------------------------------------------------- 5. split leakage
+def test_5_time_split_keeps_a_guard_band():
+    t = np.arange(0, 120, 1 / 8.0)
+    pool = list(range(len(t)))
+    sp = cc.split_train_val(pool, list(t), ordered=True)
+    assert sp.method == "time" and sp.val and sp.train
+    gap = np.min(np.abs(t[sp.train][:, None] - t[sp.val][None, :]))
+    assert gap > cc.VAL_GUARD_S
+    assert 0.15 <= len(sp.val) / len(t) <= 0.25
+    assert not (set(sp.train) & set(sp.val)) and not (set(sp.guard) & set(sp.train))
+
+
+def test_5b_unordered_and_small_inputs():
+    sp = cc.split_train_val(list(range(100)), [None] * 100, ordered=False)
+    assert sp.method == "random" and len(sp.val) == 20 and not set(sp.val) & set(sp.train)
+    small = cc.split_train_val(list(range(12)), list(range(12)), ordered=True)
+    assert small.method == "none" and small.val == [] and len(small.train) == 12
+
+
+# --------------------------------------------------------------------------- 6. legacy YAML
+@pytest.mark.skipif(not (LEGACY_KB.is_file() and LEGACY_MB.is_file()), reason="legacy YAML files not present")
+def test_6_legacy_yaml_load_and_round_trip(tmp_path):
+    kb = cio.load_calibration(LEGACY_KB)
+    assert kb.model == "equidistant" and kb.K.shape == (3, 3) and kb.D.shape == (4, 1)
+    assert kb.K[0, 0] == 799.8161994068041 and kb.D[0, 0] == -0.29709219232338074
+    assert kb.reprojection_error_rms is None and kb.images_used is None
+    mb = cio.load_calibration(LEGACY_MB)
+    assert mb.model == "plumb_bob" and mb.K.shape == (3, 3) and mb.D.shape == (1, 5)
+    assert mb.K[1, 2] == 360.3925896405361 and mb.D[0, 4] == 0.002006904040316633
+    assert mb.reprojection_error_rms == 0.9079792855694135 and mb.images_used == 1223
+    for calib in (kb, mb):
+        for layout in ("flat", "nested"):
+            p = tmp_path / f"{calib.camera_name}_{layout}.yaml"
+            cio.save_calibration(calib, p, layout)
+            doc = yaml.safe_load(p.read_text())
+            assert doc["distortion_coefficients"]["rows"] == 1  # ROS convention
+            back = cio.load_calibration(p)
+            assert back.model == calib.model
+            assert np.array_equal(back.K, calib.K)
+            assert np.array_equal(back.D, calib.D) and back.D.shape == calib.D.shape
+            assert back.reprojection_error_rms == calib.reprojection_error_rms
+
+
+def test_6b_strict_ros_and_new_file_shapes(tmp_path):
+    c = cio.CalibrationResult("cam", W, H, "equidistant", K_TRUE, EQ_D.reshape(1, 4), 0.3, 0.4, 20, {"source": "x"})
+    assert c.D.shape == (1, 4)  # as given; the loader normalizes
+    p = cio.save_calibration(c, tmp_path / "c.yaml", strict_ros=True)
+    doc = yaml.safe_load(p.read_text())
+    assert list(doc) == list(cio.ROS_KEYS)
+    back = cio.load_calibration(p)
+    assert back.D.shape == (4, 1) and back.validation_rms is None
+
+
+# --------------------------------------------------------------------------- 7. non-destructive
+def test_7_calibrate_never_touches_the_input_folder(tmp_path, capsys):
+    src = tmp_path / "imgs"
+    render_views(src, 20, COLS, ROWS, seed=7)
+    cv2.imwrite(str(src / "view_900.png"), np.full((480, 640, 3), 200, np.uint8))  # blank
+    cv2.imwrite(str(src / "view_901.png"), np.zeros((480, 640, 3), np.uint8))  # blank
+    (src / "view_902.png").write_bytes(b"not really a png")  # corrupt
+    (src / "notes.txt").write_text("hello")
+    before = folder_hashes(src)
+    code = cc.main(["calibrate", str(src), "--board", f"{COLS}x{ROWS}", "--output-dir", str(tmp_path / "out"),
+                    "--camera-name", "synthetic", "--no-report"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert folder_hashes(src) == before
+    assert "Unreadable files" in out and (tmp_path / "out" / "synthetic" / "latest.yaml").is_file()
+
+
+def test_7b_wrong_board_size_is_suggested(tmp_path, capsys):
+    src = tmp_path / "imgs"
+    render_views(src, 6, 8, 6, seed=8)
+    code = cc.main(["calibrate", str(src), "--board", "10x7", "--output-dir", str(tmp_path / "out"), "--no-report"])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "--board 8x6" in err
+
+
+def test_7c_final_refit_failure_keeps_the_validated_fit(tmp_path, monkeypatch, capsys):
+    src = tmp_path / "imgs"
+    render_views(src, 40, COLS, ROWS, seed=11)
+    for k, p in enumerate(sorted(src.glob("view_*.png"))):  # one view per second of "video"
+        p.rename(src / f"frame_{k * 24:05d}.png")
+    real = cc.fit_with_pruning
+    calls = {"n": 0}
+
+    def flaky(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:  # 1 = validated training fit, 2 = final refit
+            raise cv2.error("simulated failure")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(cc, "fit_with_pruning", flaky)
+    code = cc.main(["calibrate", str(src), "--board", f"{COLS}x{ROWS}", "--model", "plumb_bob",
+                    "--output-dir", str(tmp_path / "out"), "--no-report"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "Held-out RMS" in out and "final refit failed" in out
+
+
+# --------------------------------------------------------------------------- 8 & 9. real video
+@pytest.fixture(scope="module")
+def video_run(tmp_path_factory):
+    if not VIDEO.is_file():
+        pytest.skip(f"real video not found: {VIDEO}")
+    out = tmp_path_factory.mktemp("video_out")
+    cfg, _ = cio.load_config(None, {"output_dir": str(out), "camera_name": "macbook_builtin",
+                                    "board.cols": 10, "board.rows": 7})
+    repo_before = {p for p in REPO.rglob("*") if "__pycache__" not in p.parts and ".pytest_cache" not in p.parts}
+    t0 = time.monotonic()
+    outcome = cc.run_calibration(cfg, VIDEO, progress=False)
+    elapsed = time.monotonic() - t0
+    repo_after = {p for p in REPO.rglob("*") if "__pycache__" not in p.parts and ".pytest_cache" not in p.parts}
+    return cfg, outcome, elapsed, repo_after - repo_before
+
+
+@pytest.mark.slow
+def test_8_real_video(video_run):
+    cfg, o, elapsed, new_repo_files = video_run
+    r = o.result
+    assert r.model == "plumb_bob"
+    assert 0.55 <= r.validation_rms <= 0.85, r.validation_rms
+    assert abs(r.K[0, 0] / 712 - 1) < 0.01 and abs(r.K[1, 1] / 712 - 1) < 0.01
+    assert abs(r.K[0, 2] - 655) < 10 and abs(r.K[1, 2] - 360) < 5
+    assert "top" in o.summary  # the top of the image is the weakest area in this video
+    assert not new_repo_files, f"files written outside the output folder: {new_repo_files}"
+    assert elapsed < 60, f"took {elapsed:.0f} s"
+    print(f"\nreal video: held-out {r.validation_rms:.3f} px, fx {r.K[0, 0]:.1f}, {elapsed:.0f} s")
+
+
+@pytest.mark.slow
+def test_9_sweep_writes_no_calibration(video_run):
+    cfg, o, _e, _n = video_run
+    out = Path(cfg["output_dir"])
+    yamls_before = set(out.rglob("calibration.yaml"))
+    run_dir, rec, text = cc.run_sweep(cfg, VIDEO, progress=False)
+    assert (run_dir / "sweep.png").is_file() and (run_dir / "sweep.csv").is_file()
+    assert set(out.rglob("calibration.yaml")) == yamls_before
+    assert 10 <= rec <= 2 * cfg["advanced"]["max_frames"]
+    assert "Recommended max_frames" in text
+
+
+@pytest.mark.slow
+def test_9b_guided_capture_replay(tmp_path, monkeypatch):
+    if not VIDEO.is_file():
+        pytest.skip("real video not found")
+    monkeypatch.chdir(tmp_path)
+    code = cc.main(["capture", "--device", str(VIDEO), "--no-window", "--no-calibrate", "--limit-frames", "1200",
+                    "--board", "10x7", "--camera-name", "replay"])
+    assert code in (0, 2)
+    folders = list((tmp_path / "captures").iterdir())
+    assert len(folders) == 1
+    views = sorted(folders[0].glob("view_*.png"))
+    ts = yaml.safe_load((folders[0] / "timestamps.json").read_text())
+    assert len(views) >= 5 and set(ts) == {p.name for p in views}
+
+
+# --------------------------------------------------------------------------- 10. CLI and config
+@pytest.mark.parametrize("cmd", [[], ["capture"], ["calibrate"], ["inspect"], ["record"], ["board"], ["sweep"]])
+def test_10_help_exits_zero(cmd, capsys):
+    with pytest.raises(SystemExit) as e:
+        cc.main(cmd + ["--help"])
+    assert e.value.code == 0
+    assert "example" in capsys.readouterr().out
+
+
+def test_10b_bad_config_key_fails_before_opening_video(tmp_path, monkeypatch, capsys):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("camera_name: x\nboardd:\n  cols: 10\n")
+
+    def boom(*a, **k):
+        raise AssertionError("video was opened")
+
+    monkeypatch.setattr(cv2, "VideoCapture", boom)
+    code = cc.main(["calibrate", str(tmp_path), "--config", str(cfg)])
+    err = capsys.readouterr().err
+    assert code == 1 and "boardd" in err and "Did you mean 'board'" in err
+
+
+def test_10c_config_values_are_checked():
+    with pytest.raises(cio.ConfigError, match="meters"):
+        cio.load_config(None, {"board.square_size_m": 24})
+    with pytest.raises(cio.ConfigError, match="Did you mean 'max_frames'"):
+        cio.validate_config({**cio.DEFAULT_CONFIG, "advanced": {"max_frame": 10}})
+    cfg, _ = cio.load_config(None, {"advanced.max_edge_width_px": "none", "model": "fisheye", "board.cols": "9"})
+    assert cfg["advanced"]["max_edge_width_px"] is None and cfg["model"] == "equidistant" and cfg["board"]["cols"] == 9
+
+
+def test_10d_bad_cli_value_and_missing_input(tmp_path, capsys):
+    assert cc.main(["calibrate", str(tmp_path / "nope.avi"), "--board", "10by7"]) == 1
+    assert cc.main(["calibrate", str(tmp_path / "nope.avi")]) == 1
+    assert "not found" in capsys.readouterr().err
+
+
+def test_10e_missing_camera_gives_clear_error(capsys):
+    code = cc.main(["capture", "--device", "97", "--no-window"])
+    assert code == 1 and "camera" in capsys.readouterr().err.lower()
+
+
+# --------------------------------------------------------------------------- extras
+def test_board_pdf_is_detectable(tmp_path):
+    pdf, png, sq = cc.make_board(COLS, ROWS, None, "letter", str(tmp_path / "board"))
+    assert pdf.is_file() and png.is_file() and sq >= 15
+    gray = cv2.imread(str(png), cv2.IMREAD_GRAYSCALE)
+    ok, _ = cv2.findChessboardCorners(gray, (COLS, ROWS))
+    assert ok
+
+
+def test_corner_order_does_not_change_features():
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=3, seed=9)
+    for c in views:
+        a = cc.pose_features(cc.canonicalize_corners(c, COLS), COLS, ROWS, W, H)
+        b = cc.pose_features(cc.canonicalize_corners(c[::-1].copy(), COLS), COLS, ROWS, W, H)
+        assert np.allclose(a, b)
+
+
+def test_undistorter_and_rays_round_trip():
+    calib = cio.CalibrationResult("t", W, H, "plumb_bob", K_TRUE, PB_D)
+    rays = cio.pixels_to_rays([[640, 360], [100, 80]], calib)
+    assert np.allclose(np.linalg.norm(rays, axis=1), 1.0) and np.allclose(rays[0], [0, 0, 1], atol=1e-9)
+    back = cc.project_points("plumb_bob", rays / rays[:, 2:3], np.zeros(3), np.zeros(3), calib.K, calib.D)
+    assert np.allclose(back, [[640, 360], [100, 80]], atol=1e-6)
+    img = np.zeros((H, W, 3), np.uint8)
+    assert cio.Undistorter(calib)(img).shape == img.shape
+    fov = cio.field_of_view(calib)
+    assert 70 < fov["horizontal"] < 85
+
+
+def test_inspect_legacy_file(capsys):
+    if not LEGACY_MB.is_file():
+        pytest.skip("legacy file missing")
+    assert cc.main(["inspect", str(LEGACY_MB)]) == 0
+    out = capsys.readouterr().out
+    assert "Field of view" in out and "plumb_bob" in out
