@@ -40,12 +40,13 @@ Sharp enough            389  (29 blurry: edge width > 4 px)
 Training fit             60  (most varied views; 0 outliers dropped)
 Final fit                60  (re-selected from all sharp boards; 0 dropped)
 
-Model         plumb_bob  (auto: equidistant was 4.8% worse)
+Model         plumb_bob  (auto: equidistant was 4.8% worse; tangential terms lowered held-out RMS by 4.6%)
 Held-out RMS  0.68 px  -> OK    (GOOD < 0.5, OK 0.5-1.0, POOR > 1.0)
+  typical view 0.59 px, over 79 views the fit never saw
 Coverage      85% of image grid -> GOOD
   Weakest area: the top-left, the top-right and the bottom-left of the image.
 Tilt          72% of views tilted >= 25 deg -> GOOD
-Stability     fx changed 0.1%, cx 0.3 px between fits -> GOOD
+Stability     focal length changed 0.1%, principal point 1.6 px between fits -> GOOD
 
 Next step: Usable as is. To get below 0.5 px, capture again with `python camcal.py capture` ...
 Saved calib_out/macbook_builtin/20261130_121756/calibration.yaml
@@ -71,10 +72,13 @@ Good input matters more than anything else. Each rule comes with the reason for 
 
 In `capture`, the window shows:
 
-- a checklist: **Views saved**, **Coverage** (goal 80%) and **Tilted views** (goal 50%), each ticked when met;
+- a checklist: **Good views** (goal 40), **Coverage** (goal 80%) and **Tilted views** (goal 50%), each ticked when met;
 - a grid over the image: green cells have 3+ views, yellow cells have some, and the **blue box** is where to
   move the board next;
 - a status line: "Hold still...", "Too blurry", "Already have this view: move or tilt the board", or "Saved view N".
+
+From the 12th view on, each new view is checked with a quick fit. A view that looks off (the board moved
+or bent) is kept on disk but does not count toward the goals, so the live numbers match the final summary.
 
 It saves a view only when the board is sharp, still and in a new pose. It finishes on its own once all
 three goals are met, and you can press **Q** at any point once you're happy (15 views minimum). Keys: **SPACE** saves the current view anyway, **Q** finishes and calibrates, **ESC**
@@ -87,10 +91,18 @@ display is mirrored; saved views are not. If the camera faces away from you, add
 
 | Line | GOOD | OK | POOR | If it is not GOOD |
 | --- | --- | --- | --- | --- |
-| Held-out RMS: error on frames the fit never saw | < 0.5 px | 0.5-1.0 px | > 1.0 px | Capture again with `capture`; follow the coverage and tilt hints. |
-| Coverage: share of an 8x6 image grid with corners from 3+ views | >= 80% | 60-80% | < 60% | Hold the board in the areas the summary names. |
+| Held-out RMS: error on frames the fit never saw (see below) | < 0.5 px | 0.5-1.0 px | > 1.0 px | Capture again with `capture`; follow the coverage and tilt hints. |
+| Coverage: share of an 8x6 image grid with corners from 3+ views | >= 80% | 60-80% | < 60% | Hold the board in the areas the summary names ("No views at all" first, then "Only 1-2 views"). |
 | Tilt: share of views tilted >= 25 degrees to the line of sight | >= 50% | 20-50% | < 20% | Tilt the board 30-50 degrees in every direction. |
 | Stability: change between the training-only fit and the final fit | fx, fy within 0.5%; cx, cy within 5 px | | WARNING | Capture more varied views. |
+
+**Held-out RMS** is measured on views set aside before fitting. A held-out view that fails the same
+outlier rule as training (above 1 px and 3x the median) is left out of the grade and listed by name, with
+the RMS including it shown next to it. At most 10% of held-out views can be left out this way. The
+**typical view** line is the median per-view error.
+
+**Coverage** counts only the views in the final fit. If outlier views were dropped, the line also shows
+the coverage before they were dropped, so you can see whether the gap is real or just a few bad views.
 
 Other notes you may see:
 
@@ -149,9 +161,12 @@ mistyped keys stop the run immediately with a "did you mean" hint.
 | `advanced.record_device` | 0 | Camera number for `capture` and `record` | `--device` |
 | `advanced.record_width`, `record_height` | 1280, 720 | Requested camera resolution | `--width`, `--height` |
 
-`auto` fits both lens models on the same frames. It keeps `plumb_bob` unless `equidistant` is at least
-5% better on held-out frames, and it rejects any fit with fx/fy outside 0.95-1.05 or a principal point
-more than 10% of the image from center.
+`auto` fits three candidates on the same frames: `plumb_bob` with and without tangential distortion, and
+`equidistant`. It keeps tangential terms (p1, p2) only if they make the held-out error at least 2% lower;
+otherwise they are fixed at 0, which makes the principal point much steadier ("plumb_bob, tangential off";
+still saved as a standard `plumb_bob` file). It then keeps the pinhole model unless `equidistant` is at
+least 5% better. It rejects any fit with fx/fy outside 0.95-1.05 or a principal point more than 10% of the
+image from center.
 
 ## 6. Output files
 
@@ -177,7 +192,9 @@ reprojection_error_rms: 0.83   # error on the frames used in the final fit
 validation_rms: 0.68           # error on held-out frames (the honest number)
 images_used: 60
 frames_used: [frame_000084, ...]
-model_selected_by: 'auto: equidistant was 4.8% worse'
+model_selected_by: 'auto: equidistant was 4.8% worse; tangential terms lowered held-out RMS by 4.6%'
+tangential_distortion_fixed: false   # true when p1 = p2 = 0 was chosen
+validation_views: 79           # held-out views counted (any left out as outliers are listed)
 board: {cols: 10, rows: 7, square_size_m: null}
 source: video/1793996228.36232.avi
 opencv_version: 5.0.0

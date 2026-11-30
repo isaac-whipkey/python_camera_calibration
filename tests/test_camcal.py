@@ -611,6 +611,64 @@ def test_xm_fisheye_held_out_pose_is_refined_on_pixels(monkeypatch):
     assert n == 15 and v_pix <= v_norm + 1e-9
 
 
+# --------------------------------------------------------------------------- tangential model, robust held-out error, capture screening
+def _auto_choice(D, seed):
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, D, n=40, seed=seed)
+    ds = dataset(views)
+    split = cc.split_train_val(list(range(40)), [None] * 40, ordered=False)
+    return cc.choose_model("auto", ds, split, 60, log=lambda m: None)
+
+
+def test_t1_auto_switches_tangential_off_when_the_lens_has_none():
+    winner, reason, _ = _auto_choice(np.array([[-0.12, 0.08, 0.0, 0.0, -0.02]]), seed=16)
+    assert winner.model == cc.PLUMB_BOB_NO_TANGENTIAL and "tangential terms did not help" in reason
+    assert cc.saved_model(winner.model) == "plumb_bob"
+    assert np.allclose(winner.sf.fit.D[0, 2:4], 0.0)
+
+
+def test_t2_auto_keeps_tangential_when_the_lens_has_it():
+    winner, reason, _ = _auto_choice(np.array([[-0.12, 0.08, 0.004, -0.003, -0.02]]), seed=17)
+    assert winner.model == "plumb_bob" and "tangential terms lowered" in reason
+
+
+def test_t3_saved_file_for_tangential_off_is_plain_plumb_bob(tmp_path):
+    src = tmp_path / "imgs"
+    render_views(src, 40, COLS, ROWS, seed=18)  # rendered without lens distortion
+    cfg, _ = cio.load_config(None, {"board.cols": COLS, "board.rows": ROWS, "output_dir": str(tmp_path / "out"),
+                                    "camera_name": "t3"})
+    o = cc.run_calibration(cfg, src, make_report=False, progress=False)
+    saved = cio.load_calibration(o.latest_path)
+    assert saved.model == "plumb_bob" and saved.D.shape == (1, 5)
+    assert saved.metadata["tangential_distortion_fixed"] is True and np.allclose(saved.D[0, 2:4], 0.0)
+
+
+def test_v1_one_bad_held_out_view_does_not_drive_the_grade():
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=30, seed=19)
+    views[25] = views[25] + np.random.default_rng(2).normal(0, 3, views[25].shape)  # one bad held-out view
+    ds = dataset(views)
+    fit = cc.fit_model("plumb_bob", ds, list(range(20)))
+    v = cc.robust_validation("plumb_bob", ds, list(range(20, 30)), fit.K, fit.D)
+    assert [f for f, _ in v.left_out] == ["v025"] and v.n_used == 9
+    assert v.rms < 0.3 < v.rms_all and abs(v.typical - math.sqrt(2) * 0.1) < 0.05
+
+
+def test_c1_capture_does_not_count_views_that_look_off(tmp_path, monkeypatch):
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=20, seed=20)
+    views[14] = views[14] + np.random.default_rng(3).normal(0, 4, views[14].shape)
+    seq = iter([c for v in views for c in (v, v)])  # each view seen twice: first look, then still
+    monkeypatch.setattr(cc, "detect_board_fast", lambda *a, **k: next(seq))
+    monkeypatch.setattr(cc, "board_edge_width", lambda *a, **k: 1.0)
+    monkeypatch.setattr(cc, "CAPTURE_NOVELTY", 0.0)
+    s = cc.CaptureSession(COLS, ROWS, (W, H), tmp_path / "c", 4.0)
+    frame = np.zeros((H, W, 3), np.uint8)
+    for k in range(20):
+        s.process(frame, 2.0 * k)
+        s.process(frame, 2.0 * k + 1.0)
+    assert s.n_saved == 20 and s.n_good == 19 and s.good[14] is False
+    good_counts = cc.cell_frame_counts([views[i] for i in range(20) if i != 14], W, H)
+    assert np.array_equal(s.counts(), good_counts)
+
+
 # --------------------------------------------------------------------------- extras
 def test_board_pdf_is_detectable(tmp_path):
     pdf, png, sq = cc.make_board(COLS, ROWS, None, "letter", str(tmp_path / "board"))

@@ -55,6 +55,7 @@ OUTLIER_MAX_DROP_FRAC = 0.10
 OUTLIER_MAX_PASSES = 2
 CHECK_COND_MAX_RETRIES = 10
 AUTO_FISHEYE_GAIN = 0.95  # equidistant must be at least 5% better to beat plumb_bob
+AUTO_TANGENTIAL_GAIN = 0.98  # free tangential distortion must be at least 2% better to be kept
 SANITY_ASPECT = (0.95, 1.05)
 SANITY_PP_FRAC = 0.10
 STABILITY_F_FRAC = 0.005
@@ -77,6 +78,7 @@ CAPTURE_MIN = 15
 CAPTURE_NOVELTY = 0.10  # pose-feature distance a new view must have from every saved one
 CAPTURE_STILL_PX = 2.0  # mean corner motion per frame below which the board counts as still
 CAPTURE_MIN_GAP_S = 0.3
+CAPTURE_SCREEN_MIN = 12  # from this many views on, each new view is checked with a quick fit
 LIVE_DETECT_WIDTH = 800
 DETECT_VERSION = 2  # bump when corner detection changes, so saved detections are not reused
 
@@ -505,6 +507,20 @@ class Dataset:
         return np.array([(self.cols - 1) / 2.0 * self.square, (self.rows - 1) / 2.0 * self.square, 0.0])
 
 
+PLUMB_BOB_NO_TANGENTIAL = "plumb_bob_notan"  # internal candidate: p1 = p2 = 0
+
+
+def saved_model(model: str) -> str:
+    """The ROS distortion_model a candidate is written as."""
+    return "plumb_bob" if model == PLUMB_BOB_NO_TANGENTIAL else model
+
+
+def model_label(model: str) -> str:
+    if model == PLUMB_BOB_NO_TANGENTIAL:
+        return "plumb_bob, tangential off"
+    return model
+
+
 def _cv_fisheye_calibrate(*args: Any, **kwargs: Any) -> Any:
     """Indirection so tests can simulate OpenCV failures."""
     return cv2.fisheye.calibrate(*args, **kwargs)
@@ -519,8 +535,9 @@ def _fisheye_flags(check_cond: bool) -> int:
 
 def _solve(model: str, ds: Dataset, used: Sequence[int], check_cond: bool = True) -> Tuple[float, np.ndarray, np.ndarray, list, list]:
     n = len(used)
-    if model in ("plumb_bob", "rational_polynomial"):
-        flags = cv2.CALIB_RATIONAL_MODEL if model == "rational_polynomial" else 0
+    if model in ("plumb_bob", PLUMB_BOB_NO_TANGENTIAL, "rational_polynomial"):
+        flags = {"rational_polynomial": cv2.CALIB_RATIONAL_MODEL,
+                 PLUMB_BOB_NO_TANGENTIAL: cv2.CALIB_ZERO_TANGENT_DIST}.get(model, 0)
         op = [ds.obj.astype(np.float32)] * n
         ip = [ds.corners(i).reshape(-1, 1, 2).astype(np.float32) for i in used]
         rms, K, D, rv, tv = cv2.calibrateCamera(op, ip, ds.image_size, None, None, flags=flags, criteria=CALIB_CRITERIA)
@@ -725,6 +742,47 @@ def solve_pose(model: str, ds: Dataset, corners: np.ndarray, K: np.ndarray, D: n
     return r, t
 
 
+@dataclasses.dataclass
+class Validation:
+    rms: float  # graded number: RMS over held-out views, outlier views left out (same rule as training)
+    rms_all: float  # RMS over every held-out view that could be posed
+    typical: float  # median per-view RMS
+    n_used: int
+    n_posed: int
+    n_total: int
+    left_out: List[Tuple[str, float]]  # (frame_id, per-view RMS) of held-out views not counted
+
+
+def robust_validation(model: str, ds: Dataset, positions: Sequence[int], K: np.ndarray, D: np.ndarray) -> Optional[Validation]:
+    """Held-out error that one bad view cannot dominate.
+
+    Views failing the training outlier rule (above max(1 px, 3 x median)) are left out, at most 10%
+    of them, worst first, and listed so the summary can say so.
+    """
+    errs = []  # (position, squared errors per corner)
+    for i in positions:
+        pose = solve_pose(model, ds, ds.corners(i), K, D)
+        if pose is None:
+            continue
+        d = project_points(model, ds.obj, pose[0], pose[1], K, D) - ds.corners(i)
+        e = np.sum(d * d, axis=1)
+        if np.all(np.isfinite(e)):
+            errs.append((i, e))
+    if not errs:
+        return None
+    per = np.array([math.sqrt(float(np.mean(e))) for _, e in errs])
+    thr = max(OUTLIER_MIN_PX, OUTLIER_MEDIAN_MULT * float(np.median(per)))
+    cap = max(1, int(math.floor(OUTLIER_MAX_DROP_FRAC * len(errs))))
+    drop = [j for j in np.argsort(-per) if per[j] > thr][:cap]
+    keep = [j for j in range(len(errs)) if j not in set(drop)]
+    rms_of = lambda idx: math.sqrt(float(np.mean(np.concatenate([errs[j][1] for j in idx]))))  # noqa: E731
+    return Validation(
+        rms=rms_of(keep), rms_all=rms_of(range(len(errs))), typical=float(np.median(per)),
+        n_used=len(keep), n_posed=len(errs), n_total=len(list(positions)),
+        left_out=[(ds.dets[errs[j][0]].frame_id, float(per[j])) for j in sorted(drop, key=lambda j: -per[j])],
+    )
+
+
 def validation_rms(model: str, ds: Dataset, positions: Sequence[int], K: np.ndarray, D: np.ndarray) -> Tuple[Optional[float], int]:
     """RMS over all held-out corners, with each held-out board's pose estimated from K, D."""
     sq = []
@@ -814,9 +872,12 @@ def _random_split(pool: List[int], need_val: int, note: str) -> Split:
 class Candidate:
     model: str
     sf: Optional[SelectedFit]
-    val_rms: Optional[float]
-    n_val: int
+    val: Optional[Validation]
     problems: List[str]
+
+    @property
+    def val_rms(self) -> Optional[float]:
+        return self.val.rms if self.val is not None else None
 
     @property
     def ok(self) -> bool:
@@ -834,42 +895,52 @@ def evaluate_candidate(model: str, ds: Dataset, split: Split, max_frames: int) -
         sf = fit_with_pruning(model, ds, split.train, max_frames)
     except (cv2.error, np.linalg.LinAlgError, CalibrationFailed) as e:
         msg = str(e).strip().splitlines()[-1] if str(e).strip() else type(e).__name__
-        return Candidate(model, None, None, 0, [f"solver failed ({msg[:120]})"])
-    vr, nv = (None, 0)
-    if split.val:
-        vr, nv = validation_rms(model, ds, split.val, sf.fit.K, sf.fit.D)
+        return Candidate(model, None, None, [f"solver failed ({msg[:120]})"])
+    val = robust_validation(model, ds, split.val, sf.fit.K, sf.fit.D) if split.val else None
     problems = sanity_problems(sf.fit.K, sf.fit.D, *ds.image_size)
-    if split.val and vr is None:
+    if split.val and val is None:
         problems.append("could not be checked against the held-out frames")
-    return Candidate(model, sf, vr, nv, problems)
+    return Candidate(model, sf, val, problems)
 
 
 def choose_model(requested: str, ds: Dataset, split: Split, max_frames: int, log: Callable[[str], None] = _info) -> Tuple[Candidate, str, Dict[str, Candidate]]:
     """Fit the candidate model(s) and pick one. Returns (winner, reason, all candidates)."""
-    models = ["plumb_bob", "equidistant"] if requested == "auto" else [requested]
+    models = [PLUMB_BOB_NO_TANGENTIAL, "plumb_bob", "equidistant"] if requested == "auto" else [requested]
     cands: Dict[str, Candidate] = {}
     for m in models:
-        log(f"Fitting the {m} lens model...")
+        log(f"Fitting the {model_label(m)} lens model...")
         cands[m] = evaluate_candidate(m, ds, split, max_frames)
     if requested != "auto":
         c = cands[requested]
         if c.sf is None:
             raise CalibrationFailed(f"The {requested} model could not be fitted: {'; '.join(c.problems)}.")
         return c, "set by you", cands
-    pb, eq = cands["plumb_bob"], cands["equidistant"]
+    pb0, pb, eq = cands[PLUMB_BOB_NO_TANGENTIAL], cands["plumb_bob"], cands["equidistant"]
     what = "held-out" if split.val else "training"
-    if pb.ok and eq.ok:
-        if eq.score <= AUTO_FISHEYE_GAIN * pb.score:
-            gain = 100.0 * (1 - eq.score / pb.score)
+    # 1. Pinhole: keep tangential distortion only if the data clearly supports it.
+    if pb0.ok and pb.ok:
+        if pb.score <= AUTO_TANGENTIAL_GAIN * pb0.score:
+            pin, tan_why = pb, f"tangential terms lowered {what} RMS by {100.0 * (1 - pb.score / pb0.score):.1f}%"
+        else:
+            pin, tan_why = pb0, "tangential terms did not help"
+    elif pb.ok or pb0.ok:
+        pin, tan_why = (pb, "") if pb.ok else (pb0, "")
+    else:
+        pin, tan_why = None, ""
+    tail = f"; {tan_why}" if tan_why else ""
+    # 2. Fisheye only if it is clearly better than the pinhole choice.
+    if pin is not None and eq.ok:
+        if eq.score <= AUTO_FISHEYE_GAIN * pin.score:
+            gain = 100.0 * (1 - eq.score / pin.score)
             return eq, f"auto: {gain:.1f}% lower {what} RMS than plumb_bob", cands
-        worse = 100.0 * (eq.score / pb.score - 1)
+        worse = 100.0 * (eq.score / pin.score - 1)
         if abs(worse) < 0.5:
-            return pb, "auto: both lens models fit equally well, so the simpler plumb_bob was kept", cands
+            return pin, f"auto: fisheye model no better{tail}", cands
         if worse > 0:
-            return pb, f"auto: equidistant was {worse:.1f}% worse", cands
-        return pb, f"auto: equidistant was only {-worse:.1f}% better, so the simpler plumb_bob was kept", cands
-    if pb.ok:
-        return pb, f"auto: equidistant rejected ({'; '.join(eq.problems)})", cands
+            return pin, f"auto: equidistant was {worse:.1f}% worse{tail}", cands
+        return pin, f"auto: equidistant only {-worse:.1f}% better{tail}", cands
+    if pin is not None:
+        return pin, f"auto: equidistant rejected ({'; '.join(eq.problems)}){tail}", cands
     if eq.ok:
         return eq, f"auto: plumb_bob rejected ({'; '.join(pb.problems)})", cands
     detail = "; ".join(f"{c.model}: {', '.join(c.problems)}" for c in (pb, eq))
@@ -1043,6 +1114,13 @@ def run_calibration(
     cell_counts = cell_frame_counts(corner_sets, W, H)
     coverage = float(np.mean(cell_counts >= COVERAGE_MIN_FRAMES))
     sparse_desc = describe_sparse(cell_counts < COVERAGE_MIN_FRAMES)
+    empty_desc = describe_sparse(cell_counts == 0)
+    thin_desc = describe_sparse((cell_counts > 0) & (cell_counts < COVERAGE_MIN_FRAMES))
+    dropped_views = [p for p in dict.fromkeys(winner.sf.pruned + final.pruned) if p not in set(final.selected)]
+    coverage_before = coverage
+    if dropped_views:
+        before = cell_frame_counts(corner_sets + [ds.corners(i) for i in dropped_views], W, H)
+        coverage_before = float(np.mean(before >= COVERAGE_MIN_FRAMES))
     angles = view_angles(fit.rvecs, fit.tvecs, ds.board_center)
     tilt_share = float(np.mean(angles >= TILT_DEG)) if len(angles) else 0.0
     stability = None
@@ -1064,6 +1142,7 @@ def run_calibration(
     meta = {
         "frames_used": [ds.dets[i].frame_id for i in final.selected],
         "model_selected_by": reason,
+        "tangential_distortion_fixed": model == PLUMB_BOB_NO_TANGENTIAL,
         "board": {"cols": cols, "rows": rows, "square_size_m": b["square_size_m"]},
         "source": _source_label(source.path),
         "opencv_version": cio.opencv_version(),
@@ -1071,11 +1150,16 @@ def run_calibration(
         "created": cio.now_iso(),
     }
     result = CalibrationResult(
-        camera_name=cfg["camera_name"], image_width=W, image_height=H, model=model,
-        K=fit.K, D=cio.normalize_distortion(fit.D, model),
+        camera_name=cfg["camera_name"], image_width=W, image_height=H, model=saved_model(model),
+        K=fit.K, D=cio.normalize_distortion(fit.D, saved_model(model)),
         reprojection_error_rms=fit.rms, validation_rms=winner.val_rms,
         images_used=len(final.selected), metadata=meta,
     )
+    if winner.val is not None:
+        meta["validation_views"] = winner.val.n_used
+        if winner.val.left_out:
+            meta["validation_rms_all_views"] = round(winner.val.rms_all, 6)
+            meta["validation_views_left_out"] = [f for f, _ in winner.val.left_out]
     yaml_path = cio.save_calibration(result, run_dir / "calibration.yaml", a["yaml_matrix_format"], a["strict_ros"])
     latest = Path(cfg["output_dir"]) / cfg["camera_name"] / "latest.yaml"
     shutil.copyfile(yaml_path, latest)
@@ -1106,18 +1190,29 @@ def run_calibration(
     if final is not winner.sf:
         lines.append(f"Final fit             {len(final.selected):5d}  (re-selected from all sharp boards; {len(final.pruned)} dropped)")
     lines.append("")
-    lines.append(f"Model         {model}  ({reason})")
-    if winner.val_rms is not None:
-        lines.append(f"Held-out RMS  {winner.val_rms:.2f} px  -> {rms_grade:<5} (GOOD < {RMS_GOOD}, OK {RMS_GOOD}-{RMS_OK}, POOR > {RMS_OK})")
-        if winner.n_val < len(split.val):
-            lines.append(f"  (measured on {winner.n_val} of {len(split.val)} held-out frames; the rest could not be posed)")
+    lines.append(f"Model         {model_label(model)}  ({reason})")
+    if winner.val is not None:
+        v = winner.val
+        lines.append(f"Held-out RMS  {v.rms:.2f} px  -> {rms_grade:<5} (GOOD < {RMS_GOOD}, OK {RMS_GOOD}-{RMS_OK}, POOR > {RMS_OK})")
+        lines.append(f"  typical view {v.typical:.2f} px, over {v.n_used} views the fit never saw")
+        if v.left_out:
+            shown = ", ".join(f"{f} ({e:.2f} px)" for f, e in v.left_out)
+            lines.append(f"  left out as outliers: {shown}; {v.rms_all:.2f} px with them")
+        if v.n_posed < v.n_total:
+            lines.append(f"  ({v.n_total - v.n_posed} held-out view(s) could not be posed and were skipped)")
     else:
         lines.append(f"Training RMS  {fit.rms:.2f} px  -> {rms_grade:<5} (no frames held out; this number is optimistic)")
-    lines.append(f"Coverage      {coverage:.0%} of image grid -> {cov_grade}")
+    cov_txt = f"Coverage      {coverage:.0%} of image grid -> {cov_grade}"
+    if coverage_before > coverage + 1e-9:
+        cov_txt += f"  ({coverage_before:.0%} before {len(dropped_views)} outlier view(s) were dropped)"
+    lines.append(cov_txt)
     warnings: List[str] = []
     fixes: List[str] = []
     if sparse_desc and cov_grade != "GOOD":
-        lines.append(f"  ! Few or no corners in {sparse_desc}.")
+        if empty_desc:
+            lines.append(f"  ! No views at all in {empty_desc}.")
+        if thin_desc:
+            lines.append(f"  ! Only 1-2 views in {thin_desc} (3+ wanted).")
         if sparse_desc == "most of the image":
             lines.append("    Next capture: move the board over the whole image, especially the corners and edges.")
             fixes.append("move the board over the whole image, especially the corners and edges")
@@ -1326,9 +1421,9 @@ def run_sweep(cfg: Dict[str, Any], source_path: os.PathLike, use_cache: bool = T
         fh.write("frames,train_rms_px,heldout_rms_px,heldout_min_px,heldout_max_px\n")
         for r in rows_out:
             fh.write(",".join(f"{x:.4f}" if isinstance(x, float) else str(x) for x in r) + "\n")
-    _plot_sweep(run_dir / "sweep.png", rows_out, rec, model)
+    _plot_sweep(run_dir / "sweep.png", rows_out, rec, model_label(model))
     text = (
-        f"Sweep ({model}, {len(split.val)} held-out frames): held-out RMS levels off at {best:.3f} px.\n"
+        f"Sweep ({model_label(model)}, {len(split.val)} held-out frames): held-out RMS levels off at {best:.3f} px.\n"
         f"Recommended max_frames: {rec} (smallest count within 2% of the best).\n"
         f"Plot: {run_dir / 'sweep.png'}   Data: {run_dir / 'sweep.csv'}\n"
         "No calibration file was written; run `calibrate` for that.\n"
@@ -1509,25 +1604,67 @@ class CaptureSession:
         self.still_px = CAPTURE_STILL_PX * max(1.0, self.W / 1280.0)  # scale with resolution
         self.first_t: Optional[float] = None
         self.ever_seen = False
+        self.good: List[bool] = []  # False = this saved view looks like an outlier and does not count
+        self.screen_model = "plumb_bob"
 
     @property
     def n_saved(self) -> int:
         return len(self.feats)
 
+    @property
+    def n_good(self) -> int:
+        return int(sum(self.good))
+
+    @property
+    def n_rejected(self) -> int:
+        return self.n_saved - self.n_good
+
+    def _good(self) -> List[int]:
+        return [i for i, g in enumerate(self.good) if g]
+
     def counts(self) -> np.ndarray:
-        return cell_frame_counts(self.corner_sets, self.W, self.H)
+        """Views per grid cell, counting only views that calibrate is expected to keep."""
+        return cell_frame_counts([self.corner_sets[i] for i in self._good()], self.W, self.H)
 
     def coverage(self) -> float:
         return float(np.mean(self.counts() >= COVERAGE_MIN_FRAMES))
 
     def tilt_share(self) -> float:
-        return float(np.mean(self.tilted)) if self.tilted else 0.0
+        good = self._good()
+        return float(np.mean([self.tilted[i] for i in good])) if good else 0.0
 
     @property
     def done(self) -> bool:
         if self.n_saved >= self.cap:
             return True
-        return self.n_saved >= self.goal and self.coverage() >= COV_GOOD and self.tilt_share() >= TILT_GOOD
+        return self.n_good >= self.goal and self.coverage() >= COV_GOOD and self.tilt_share() >= TILT_GOOD
+
+    def _screen(self) -> None:
+        """Quick fit over all saved views; mark the ones calibrate would drop as outliers.
+
+        Uses the same rule as calibrate (above max(1 px, 3 x median)), so the live coverage
+        and tilt numbers match what the final summary will report.
+        """
+        n = self.n_saved
+        self.good = [True] * n
+        if n < CAPTURE_SCREEN_MIN:
+            return
+        ds = Dataset([Detection(i, str(i), None, c, None) for i, c in enumerate(self.corner_sets)],
+                     self.cols, self.rows, None, (self.W, self.H))
+        try:
+            fit = fit_model(self.screen_model, ds, list(range(n)))
+            if self.screen_model == "plumb_bob" and float(np.median(fit.per_image)) > 0.8:
+                alt = fit_model("equidistant", ds, list(range(n)))  # maybe a fisheye lens
+                if float(np.median(alt.per_image)) < float(np.median(fit.per_image)):
+                    self.screen_model, fit = "equidistant", alt
+        except (cv2.error, np.linalg.LinAlgError, CalibrationFailed):
+            return
+        per = dict(zip(fit.used, fit.per_image))
+        thr = max(OUTLIER_MIN_PX, OUTLIER_MEDIAN_MULT * float(np.median(fit.per_image)))
+        cap = max(1, int(math.floor(OUTLIER_MAX_PASSES * OUTLIER_MAX_DROP_FRAC * n)))
+        worst = sorted((i for i in fit.used if per[i] > thr), key=lambda i: -per[i])[:cap]
+        bad = set(range(n)) - set(fit.used) | set(worst)
+        self.good = [i not in bad for i in range(n)]
 
     def target_cell(self) -> Tuple[int, int]:
         counts = self.counts().astype(float)
@@ -1545,7 +1682,7 @@ class CaptureSession:
             return f"Next: move the board to the {_cell_region(r, c).upper()} of the screen (blue box)"
         if self.tilt_share() < TILT_GOOD:
             return "Next: tilt the board 30-50 degrees (left, right, up, down)"
-        if self.n_saved < self.goal:
+        if self.n_good < self.goal:
             return "Next: keep varying distance and angle"
         return "All set! Finishing..."
 
@@ -1586,7 +1723,8 @@ class CaptureSession:
         state.update(edge=edge, tilt=tilt, motion=motion)
         sharp = self.max_edge is None or edge is None or edge <= self.max_edge
         still = motion is not None and motion <= self.still_px
-        novel = not self.feats or float(np.min(np.linalg.norm(np.stack(self.feats) - feat, axis=1))) >= CAPTURE_NOVELTY
+        good_feats = [self.feats[i] for i in self._good()]
+        novel = not good_feats or float(np.min(np.linalg.norm(np.stack(good_feats) - feat, axis=1))) >= CAPTURE_NOVELTY
         if not force:
             if not sharp:
                 state["status"] = f"Too blurry ({edge:.1f} px): hold still or add light"
@@ -1609,8 +1747,13 @@ class CaptureSession:
         self.corner_sets.append(corners)
         self.times[name] = round(float(t), 4)
         self.last_save_t = t
+        self.good.append(True)
+        self._screen()
         self.write_timestamps()
-        state.update(saved=True, status=f"Saved view {self.n_saved}")
+        if self.good[-1]:
+            state.update(saved=True, status=f"Saved view {self.n_saved}")
+        else:
+            state.update(saved=True, status=f"Saved view {self.n_saved}, but it looks off (moved or bent?) and won't count")
         return state
 
     def write_timestamps(self) -> None:
@@ -1633,11 +1776,13 @@ class CaptureSession:
             cv2.rectangle(img, (0, 0), (img.shape[1] - 1, img.shape[0] - 1), BGR_GREEN, 14)
         cov, tilt = self.coverage(), self.tilt_share()
         items = [
-            (f"Views saved  {self.n_saved}/{self.goal}", self.n_saved >= self.goal),
+            (f"Good views   {self.n_good}/{self.goal}", self.n_good >= self.goal),
             (f"Coverage     {cov:.0%}  (goal {COV_GOOD:.0%})", cov >= COV_GOOD),
             (f"Tilted views {tilt:.0%}  (goal {TILT_GOOD:.0%})", tilt >= TILT_GOOD),
         ]
         texts = [("[x]  " if met else "[  ]  ") + t for t, met in items] + [state.get("status", "")]
+        if self.n_rejected:
+            texts.append(f"{self.n_rejected} saved view(s) look off and don't count")
         panel_w = max(cv2.getTextSize(t, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)[0][0] for t in texts) + 24
         x = 12
         if target is not None and target[1] < GRID_COLS / 2 and target[0] < 2:
@@ -1647,6 +1792,8 @@ class CaptureSession:
             _put_text(img, line, (x, y), BGR_GREEN if met else BGR_WHITE)
             y += 28
         _put_text(img, state.get("status", ""), (x, y + 6), BGR_YELLOW)
+        if self.n_rejected:
+            _put_text(img, texts[-1], (x, y + 34), (200, 200, 200), 0.5)
         _put_text(img, self.hint(mirror), (12, img.shape[0] - 44), BGR_WHITE)
         _put_text(img, "SPACE save this view   Q finish and calibrate   ESC cancel", (12, img.shape[0] - 14),
                   (200, 200, 200), 0.5)
@@ -1720,7 +1867,9 @@ def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, cali
     if session.n_saved == 0:
         _err("No views were saved." + ("" if aborted else " Hold the whole board in view and keep it still for a moment."))
         return 0 if aborted else 2
-    _info(f"Captured {session.n_saved} views (coverage {session.coverage():.0%}, tilted {session.tilt_share():.0%}) in {out_dir}")
+    rejected = f"; {session.n_rejected} looked off and are not counted" if session.n_rejected else ""
+    _info(f"Captured {session.n_saved} views ({session.n_good} good{rejected}; coverage {session.coverage():.0%}, "
+          f"tilted {session.tilt_share():.0%}) in {out_dir}")
     if aborted:
         _info("Cancelled. The saved views are kept; calibrate them later with:")
         _info(f"  python camcal.py calibrate {out_dir}")
