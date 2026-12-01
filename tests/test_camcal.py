@@ -9,6 +9,7 @@ skipped when it is missing.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import sys
@@ -339,8 +340,14 @@ def test_8_real_video(video_run):
     assert "top" in o.summary  # the top of the image is the weakest area in this video
     assert "focal length changed" in o.summary and "principal point" in o.summary  # worst of fx/fy, cx/cy
     assert not new_repo_files, f"files written outside the output folder: {new_repo_files}"
-    assert elapsed < 60, f"took {elapsed:.0f} s"
-    print(f"\nreal video: held-out {r.validation_rms:.3f} px, fx {r.K[0, 0]:.1f}, {elapsed:.0f} s")
+    assert elapsed < 90, f"took {elapsed:.0f} s"
+    unc = r.metadata["uncertainty"]
+    sig = dict(zip(unc["parameters"], unc["sigma"]))
+    assert unc["sigma_from"].startswith("bootstrap") and 0.5 < sig["fx"] < 10 and sig["cx"] < 20
+    assert abs(unc["reprojection_px"]["held_out"]["rms"] - r.validation_rms) < 1e-4
+    c = next(p for p in unc["angles"]["points"] if p["name"] == "center")
+    assert c["rel_sigma_az_deg"] < c["cal_sigma_az_deg"] and 0.07 < c["ifov_h_deg"] < 0.09
+    print(f"\nreal video: held-out {r.validation_rms:.3f} px, fx {r.K[0, 0]:.1f} +/- {sig['fx']:.2f}, {elapsed:.0f} s")
 
 
 @pytest.mark.slow
@@ -704,3 +711,188 @@ def test_inspect_legacy_file(capsys):
     assert cc.main(["inspect", str(LEGACY_MB)]) == 0
     out = capsys.readouterr().out
     assert "Field of view" in out and "plumb_bob" in out
+
+
+# --------------------------------------------------------------------------- uncertainty (calib_uncertainty.py)
+import calib_uncertainty as cu  # noqa: E402
+
+
+def _fit_all(model, views):
+    ds = dataset(views)
+    return ds, cc.fit_model(model, ds, list(range(len(views))))
+
+
+def test_u1_analytic_covariance_matches_opencv():
+    """Same math as OpenCV's own stdDeviationsIntrinsics, so the numbers must agree."""
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=30, seed=21, noise=0.2)
+    ds, fit = _fit_all("plumb_bob", views)
+    a = cu.analytic_covariance("plumb_bob", ds.obj, views, fit.K, fit.D, fit.rvecs, fit.tvecs)
+    op = [ds.obj.astype(np.float32)] * len(views)
+    ip = [v.reshape(-1, 1, 2).astype(np.float32) for v in views]
+    ext = cv2.calibrateCameraExtended(op, ip, (W, H), None, None, criteria=cc.CALIB_CRITERIA)
+    std_cv = ext[5].ravel()[:9]
+    assert np.allclose(np.sqrt(np.diag(a["cov"])), std_cv, rtol=2e-3), (np.sqrt(np.diag(a["cov"])), std_cv)
+    assert abs(a["pixel_sigma"] / 0.2 - 1) < 0.1  # recovers the simulated noise level
+
+
+@pytest.mark.parametrize("model,D,trials", [("plumb_bob", PB_D, 40), ("equidistant", EQ_D, 25)])
+def test_u2_predicted_spread_matches_repeated_fits(model, D, trials):
+    """Same poses, fresh noise each trial: the spread of the fits must match the analytic prediction."""
+    obj, clean, _ = synth_views(model, K_TRUE, D, n=25, seed=22, noise=0.0)
+    rng = np.random.default_rng(23)
+    est, pred = [], []
+    for _ in range(trials):
+        views = [c + rng.normal(0, 0.3, c.shape) for c in clean]
+        ds, fit = _fit_all(model, views)
+        lay = cu.ParamLayout.for_model(model, fit.D)
+        est.append(lay.pack(fit.K, fit.D))
+        pred.append(np.sqrt(np.diag(cu.analytic_covariance(model, ds.obj, views, fit.K, fit.D, fit.rvecs, fit.tvecs)["cov"])))
+    ratio = np.std(est, axis=0, ddof=1) / np.mean(pred, axis=0)
+    names = cu.ParamLayout.for_model(model, D).names
+    for n, r in zip(names, ratio):
+        if n in ("fx", "fy", "cx", "cy", "k1"):
+            assert 0.65 < r < 1.5, f"{model} {n}: actual/predicted spread {r:.2f}"
+
+
+def test_u3_bootstrap_agrees_with_analytic_on_independent_noise():
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=40, seed=24, noise=0.2)
+    ds, fit = _fit_all(cc.PLUMB_BOB_NO_TANGENTIAL, views)
+    a = cu.analytic_covariance(cc.PLUMB_BOB_NO_TANGENTIAL, ds.obj, views, fit.K, fit.D, fit.rvecs, fit.tvecs)
+    groups, unit = cu.time_groups([None] * len(views), 2.0)
+    assert unit == "single views" and len(groups) == 40
+    b, note = cu.bootstrap_covariance(cc.PLUMB_BOB_NO_TANGENTIAL, ds.obj, views, (W, H), fit.K, fit.D, groups, 100,
+                                      seed=1, workers=2)
+    assert note is None and b["used"] >= 95
+    ratio = np.sqrt(np.diag(b["cov"])) / np.sqrt(np.diag(a["cov"]))
+    assert np.all((ratio > 0.6) & (ratio < 1.7)), ratio
+    # p1, p2 were fixed at zero, so they are not parameters
+    assert cu.ParamLayout.for_model(cc.PLUMB_BOB_NO_TANGENTIAL, fit.D).names == ["fx", "fy", "cx", "cy", "k1", "k2", "k3"]
+
+
+def test_u3b_bootstrap_groups_follow_time_chunks():
+    groups, unit = cu.time_groups([0.0, 0.5, 1.9, 2.1, 5.0, 5.5], 2.0)
+    assert unit == "2 s chunks" and groups == [[0, 1, 2], [3], [4, 5]]
+    _b, note = cu.bootstrap_covariance("plumb_bob", None, [], (W, H), K_TRUE, PB_D, groups, 50)
+    assert "skipped" in note  # too few independent groups to trust
+
+
+def test_u4_angle_maps_linearization_and_rotation_removal():
+    calib = cio.CalibrationResult("t", W, H, "plumb_bob", K_TRUE, PB_D)
+    lay = cu.ParamLayout.for_model("plumb_bob", PB_D)
+    sig = np.array([2.0, 2.0, 3.0, 3.0, 0.005, 0.01, 0.0005, 0.0005, 0.01])
+    cov = np.diag(sig ** 2)
+    cov[0, 1] = cov[1, 0] = 0.9 * 4.0
+    ang = cu.angle_uncertainty(calib, lay, cov, (0.3, 0.3))
+    pts = {p["name"]: p for p in ang["points"]}
+    # linearized sigmas agree with brute-force sampling
+    rng = np.random.default_rng(5)
+    xy = np.array([[p["u_px"], p["v_px"]] for p in ang["points"]])
+    mc = np.std([cio.pixels_to_azel(xy, cu._calib_with(calib, lay, th))
+                 for th in rng.multivariate_normal(lay.pack(K_TRUE, PB_D), cov, 600)], axis=0)
+    lin = np.array([[p["cal_sigma_az_deg"], p["cal_sigma_el_deg"]] for p in ang["points"]])
+    assert np.all(np.abs(mc / lin - 1) < 0.15), mc / lin
+    # at the center, cx/cy act like a rotation of the camera: removing the common rotation removes most of it
+    c = pts["center"]
+    assert abs(c["cal_sigma_az_deg"] - math.degrees(3.0 / 800.0)) < 0.01  # cx sigma / fx
+    assert c["rel_sigma_az_deg"] < 0.25 * c["cal_sigma_az_deg"]
+    assert ang["rotation_sigma_deg"][1] > 0.1  # the yaw-like rotation it absorbed
+    # pixel angle at the center is 1 / fx; corner-noise angle is pixel sigma times that
+    assert abs(c["ifov_h_deg"] - math.degrees(1 / 800.0)) < 1e-4
+    assert abs(c["det_sigma_az_deg"] - 0.3 * math.degrees(1 / 800.0)) < 1e-4
+    fov = ang["fov_deg"]
+    assert abs(fov["horizontal"] - cio.field_of_view(calib)["horizontal"]) < 1e-9 and ang["fov_sigma_deg"]["horizontal"] > 0
+
+
+@pytest.mark.parametrize("model,D", [("plumb_bob", PB_D), ("equidistant", EQ_D)])
+def test_u5_azel_convention_and_round_trip(model, D):
+    calib = cio.CalibrationResult("t", W, H, model, K_TRUE, cio.normalize_distortion(D, model))
+    px = np.array([[640.0, 360.0], [900.0, 360.0], [640.0, 100.0], [50.0, 700.0]])
+    azel = cio.pixels_to_azel(px, calib)
+    assert np.allclose(azel[0], 0.0, atol=1e-9)
+    # (PB_D has small tangential terms, which tilt a row slightly: hence 0.05 deg, not 0)
+    assert azel[1, 0] > 15 and abs(azel[1, 1]) < 0.05  # right of center: positive azimuth
+    assert azel[2, 1] > 15 and abs(azel[2, 0]) < 0.05  # above center: positive elevation
+    assert azel[3, 0] < 0 and azel[3, 1] < 0
+    assert np.allclose(cio.azel_to_pixels(azel, calib), px, atol=1e-6)
+    assert np.isnan(cio.azel_to_pixels([[180.0, 0.0]], calib)).all()  # behind the camera
+
+
+def _rendered_run(tmp_path, n=40, **overrides):
+    src = tmp_path / "imgs"
+    render_views(src, n, COLS, ROWS, seed=25)
+    o = {"board.cols": COLS, "board.rows": ROWS, "output_dir": str(tmp_path / "out"), "camera_name": "u6",
+         "advanced.bootstrap_resamples": 30}
+    o.update(overrides)
+    cfg, _ = cio.load_config(None, o)
+    return cfg, cc.run_calibration(cfg, src, progress=False)
+
+
+def test_u6_calibration_writes_every_uncertainty_output(tmp_path, capsys):
+    cfg, o = _rendered_run(tmp_path)
+    saved = cio.load_calibration(o.latest_path)
+    unc = saved.metadata["uncertainty"]
+    names = unc["parameters"]
+    assert names[:4] == ["fx", "fy", "cx", "cy"] and len(unc["sigma"]) == len(names)
+    cov = np.array(unc["covariance"])
+    assert cov.shape == (len(names), len(names)) and np.all(np.linalg.eigvalsh(cov) > 0)
+    assert unc["sigma_from"].startswith("bootstrap") and "covariance_analytic" in unc
+    assert set(unc["reprojection_px"]) == {"final_fit", "held_out"}
+    # the residual statistics are the same numbers as the graded RMS values
+    assert abs(unc["reprojection_px"]["held_out"]["rms"] - saved.validation_rms) < 1e-4
+    assert abs(unc["reprojection_px"]["final_fit"]["rms"] - saved.reprojection_error_rms) < 1e-4
+    assert {p["name"] for p in unc["angles"]["points"]} >= {"center", "top_left", "bottom_right"}
+    assert "x right, y down, z forward" in unc["angles"]["convention"]
+    for f in cu.FILES.values():
+        assert (o.run_dir / f).is_file(), f
+    assert o.latest_path.with_name("latest.mat").is_file()
+    assert "Uncertainty   fx" in o.summary and "rotation removed" in o.summary
+    header = (o.run_dir / cu.FILES["intrinsics"]).read_text().splitlines()[0]
+    assert header.startswith("parameter,value,sigma,sigma_analytic,sigma_bootstrap,cov_fx")
+    rows = (o.run_dir / cu.FILES["residuals"]).read_text().splitlines()
+    assert rows[0] == ",".join(cu.RESIDUAL_COLUMNS) and len(rows) > 1000
+    pytest.importorskip("scipy")
+    from scipy.io import loadmat
+
+    m = loadmat(str(o.run_dir / cu.FILES["mat"]))
+    assert m["param_cov"].shape == cov.shape and np.allclose(m["K"], saved.K)
+    assert m["grid_az_deg"].shape == m["grid_u_px"].shape and m["bootstrap_samples"].shape[1] == len(names)
+    # inspect shows the sigmas and a range bound
+    assert cc.main(["inspect", str(o.latest_path), "--target-size", "0.3", "--min-pixels", "3"]) == 0
+    out = capsys.readouterr().out
+    assert "±" in out and "Range bound" in out and "Pixel angle" in out and "rotation removed" in out
+    # sampling from the saved covariance reproduces it
+    draws = cu.sample_calibrations(saved, 4000, seed=3)
+    lay = cu.ParamLayout(names, saved.D, saved.is_fisheye)
+    emp = np.cov(np.array([lay.pack(c.K, c.D) for c in draws]), rowvar=False)
+    assert np.allclose(np.sqrt(np.diag(emp)), unc["sigma"], rtol=0.06)
+
+
+def test_u6b_no_bootstrap_strict_ros_and_bad_settings(tmp_path):
+    cfg, o = _rendered_run(tmp_path, **{"advanced.bootstrap_resamples": 0, "advanced.strict_ros": True})
+    doc = yaml.safe_load(o.yaml_path.read_text())
+    assert "uncertainty" not in doc  # ROS-only file
+    assert (o.run_dir / cu.FILES["intrinsics"]).is_file()  # the other files are still written
+    assert "analytic" in o.summary
+    with pytest.raises(cio.ConfigError):
+        cio.load_config(None, {"advanced.bootstrap_resamples": 5})
+    args = cc.build_parser().parse_args(["calibrate", "x", "--no-bootstrap", "--fps", "5"])
+    assert cc.overrides_from_args(args) == {"advanced.bootstrap_resamples": 0, "advanced.fps": "5"}
+
+
+def test_u7_fps_sets_frame_times_for_image_folders(tmp_path):
+    d = tmp_path / "spinview"
+    d.mkdir()
+    for k in range(40):  # fewer than 150, so without --fps these would count as separate photos
+        (d / f"oryx-{1000 + k}.png").write_bytes(b"")
+    assert not cio.FrameSource(d).ordered
+    s = cio.FrameSource(d, fps=5)
+    assert s.ordered and s.fps == 5 and s.stride == 1 and "5 fps" in s.timing_note
+    assert s._times[:3] == [200.0, 200.2, 200.4]
+    big = tmp_path / "blackfly"
+    big.mkdir()
+    for k in range(600):
+        (big / f"bf_{k:05d}.png").write_bytes(b"")
+    assert cio.FrameSource(big, fps=30).stride == 4 and cio.FrameSource(big).stride == 3
+    (d / "timestamps.json").write_text(json.dumps({f"oryx-{1000 + k}.png": k * 0.25 for k in range(40)}))
+    s = cio.FrameSource(d, fps=5)
+    assert s._times[1] == 0.25 and "timestamps.json" in s.timing_note

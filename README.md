@@ -47,10 +47,15 @@ Coverage      85% of image grid -> GOOD
   Weakest area: the top-left, the top-right and the bottom-left of the image.
 Tilt          72% of views tilted >= 25 deg -> GOOD
 Stability     focal length changed 0.1%, principal point 1.6 px between fits -> GOOD
+Uncertainty   fx ±2.52, fy ±2.54, cx ±7.70, cy ±2.99 px (1-sigma, bootstrap: 100 refits over 2 s chunks)
+Angle 1-sigma calibration, camera frame:      az 0.6212°, el 0.2408° at the center, up to 0.7693°
+              calibration, rotation removed: az 0.0401°, el 0.0226° at the center, up to 0.3573°
+              corner noise: 0.0458° per point; one pixel = 1.408 mrad (0.0807°) at the center
 
 Next step: Usable as is. To get below 0.5 px, capture again with `python camcal.py capture` ...
-Saved calib_out/macbook_builtin/20261130_121756/calibration.yaml
-Latest copy calib_out/macbook_builtin/latest.yaml
+Saved calib_out/macbook_builtin/20261201_161711/calibration.yaml
+Uncertainty files in calib_out/macbook_builtin/20261201_161711: intrinsics_uncertainty.csv, ...
+Latest copy calib_out/macbook_builtin/latest.yaml (and latest.mat)
 ```
 
 Your downstream code should always load `calib_out/<camera_name>/latest.yaml`. It is a copy of the most
@@ -87,6 +92,31 @@ cancels (the views are kept). Views go to `captures/<camera_name>_<time>/` as lo
 The preview is mirrored like a selfie camera, so moving the board left moves it left on screen. Only the
 display is mirrored; saved views are not. If the camera faces away from you, add `--no-mirror`.
 
+### Machine-vision cameras (Blackfly, Oryx and other GigE or USB3 Vision cameras)
+
+`capture` and `record` open webcams through OpenCV, which cannot talk to machine-vision cameras. Record
+with the camera maker's software (SpinView for Teledyne FLIR cameras) and calibrate the result:
+
+1. Set the camera exactly as it will be used: resolution, binning, region of interest. A calibration only
+   holds for that image size.
+2. Set focus and aperture where they will be in use, then lock them. Turning either ring changes the
+   intrinsics.
+3. Record an image sequence (PNG or TIFF, not lossy video) while moving the board as in the table above.
+   A short exposure keeps the corners sharp.
+4. Calibrate the folder and give the frame rate it was recorded at:
+
+```bash
+python camcal.py calibrate path/to/blackfly_frames --board 10x7 --camera-name blackfly --fps 30
+python camcal.py calibrate path/to/oryx_frames --board 10x7 --camera-name oryx --fps 5
+```
+
+`--fps` tells camcal how far apart the frames are in time, so it holds out whole 2-second chunks and
+resamples whole chunks in the bootstrap. Without it, numbered images are assumed to be 24 fps.
+
+If the lens is focused far away, a board close to the camera is blurry. Use a larger board farther away,
+or allow some blur with `--max-edge-width 6`. On a high-resolution camera the board must still cover a
+good part of the image in each view.
+
 ## 3. Reading the summary
 
 | Line | GOOD | OK | POOR | If it is not GOOD |
@@ -104,12 +134,19 @@ the RMS including it shown next to it. At most 10% of held-out views can be left
 **Coverage** counts only the views in the final fit. If outlier views were dropped, the line also shows
 the coverage before they were dropped, so you can see whether the gap is real or just a few bad views.
 
+**Uncertainty** and **Angle 1-sigma** say how well the saved numbers are known, as 1-sigma values. They
+are not graded; section 5 explains what each one means and which to use in an error analysis.
+
 Other notes you may see:
 
 - **Training RMS ... optimistic**: fewer than 25 sharp boards, so none could be held out. Capture more views.
 - **Few boards found**: under 5% of frames had the board. Check the inner-corner count.
 - **No ... board found ... looks like a 9x6 board**: camcal tried other sizes for you. Rerun with the `--board` it suggests.
 - **Sanity check**: the fitted numbers are not physically believable. Capture again.
+- **The bootstrap spread of fx is 4.3x the analytic estimate**: normal for real data (section 5 explains
+  why). The reported 1-sigma values already include it.
+- **Numbered images were treated as consecutive video frames at 24 fps**: pass `--fps` if your images were
+  recorded at another rate.
 
 Each run also writes `report.png` showing where the board was seen, the error per frame, and the image
 before and after undistortion.
@@ -139,7 +176,98 @@ rays = pixels_to_rays([[640, 360], [100, 80]], calib)  # unit 3-D bearing vector
 `balance=0` crops to valid pixels and `balance=1` keeps every pixel (black borders). For fisheye lenses,
 `Undistorter(calib, fov_scale=1.2)` zooms out further.
 
-## 5. Config reference
+## 5. Uncertainty for error analysis
+
+Every calibration also reports how well it is known. Nothing extra to run: it is in the `uncertainty:`
+section of `calibration.yaml`, in `latest.mat` for MATLAB, and in CSV files in the run folder. All values
+are 1-sigma.
+
+**Angle convention** (also written into every file): camera frame x right, y down, z forward along the
+optical axis; `az = atan2(x, z)`, positive to the right; `el = atan2(-y, sqrt(x^2 + z^2))`, positive up;
+az = el = 0 at the principal point (cx, cy). `calib_io.pixels_to_azel()` and `azel_to_pixels()` convert
+using exactly this convention.
+
+### What is reported
+
+| Output | What it is |
+| --- | --- |
+| `sigma`, `covariance` | Full covariance of fx, fy, cx, cy and the free distortion terms, in the order of `parameters`. Use the covariance, not just the sigmas: cx and p1, or fx and fy, are strongly correlated. |
+| `sigma_analytic`, `covariance_analytic` | The same from the fit's Jacobian (board poses marginalized). Shown for comparison. |
+| `reprojection_px` | Corner error statistics for the final fit and for the held-out views: RMS, per-axis mean and spread, median, 95th percentile, max, and RMS in five rings by distance from the principal point. |
+| `angles.fov_deg`, `fov_sigma_deg` | Horizontal, vertical and diagonal field of view, edge to edge through the principal point. |
+| `angles.points` | At the center, edge midpoints and corners: az/el, the angle one pixel spans (IFOV), and the three angle sigmas below. |
+| `cal_sigma` | Angle error from the intrinsics' uncertainty, measured in the camera frame. |
+| `rel_sigma` | The same with the best-fit common rotation removed. |
+| `det_sigma` | Angle error from corner-detection noise at a single point (held-out RMS per axis, through the lens model). |
+
+Files in the run folder:
+
+- `intrinsics_uncertainty.csv`: one row per parameter: value, sigma, analytic sigma, bootstrap sigma, covariance row.
+- `angle_uncertainty.csv`: a 41-column grid over the image: u, v, az, el, IFOV and all angle sigmas with their az/el correlation.
+- `residuals.csv`: every corner of the final fit and of the held-out views: detected position, residual
+  (detected minus model), error, distance from the principal point, and whether the view was left out.
+- `calibration.mat` (also copied to `latest.mat`): all of the above as MATLAB variables, plus
+  `bootstrap_samples` (one row per refit).
+- `uncertainty.png`: angle-sigma maps, IFOV map, and corner error against distance from the center.
+
+### Analytic or bootstrap?
+
+The **analytic** estimate assumes every corner's error is independent noise and that nothing changes
+between views. Real data breaks both: a board that is not perfectly flat, motion blur, rolling shutter
+and small focus changes make the errors within one view move together. The **bootstrap** refits the
+calibration 100 times on resampled data: whole 2-second chunks of video, or single views for photos. It
+sees those effects, and is typically 2-5 times larger. camcal reports the bootstrap as `sigma` whenever it
+ran. It adds a few seconds (up to about a minute for fisheye or many views); `--no-bootstrap` skips it.
+
+### Which angle sigma to use
+
+An intrinsic change that turns every ray together, such as cx moving with p1, cannot be told apart from
+the camera being mounted at a slightly different angle.
+
+- If you measure the camera-to-body boresight **using these intrinsics** (the usual way), that common
+  rotation ends up in the boresight. Use `rel_sigma` for the intrinsics, plus the boresight's own
+  uncertainty. Using `cal_sigma` too would count the same error twice.
+- If the boresight comes from somewhere independent of these intrinsics (a mechanical drawing), use
+  `cal_sigma`.
+
+`rotation_removed_sigma_deg` says how big the removed rotation is about each camera axis.
+
+### Using it in a Monte Carlo
+
+The intrinsics' error is shared by every pixel in an image. Draw **one** set of intrinsics per trial and
+use it for every point in that trial. Do not add an independent intrinsic error to each point. Corner
+noise (`det_sigma`) is the per-point term.
+
+```python
+from calib_io import load_calibration, pixels_to_azel
+from calib_uncertainty import sample_calibrations
+
+calib = load_calibration("calib_out/blackfly/latest.yaml")
+for trial_calib in sample_calibrations(calib, 1000, seed=0):        # one camera per trial
+    azel = pixels_to_azel(detected_pixels, trial_calib)            # (N, 2) degrees
+```
+
+```matlab
+S = load('calib_out/blackfly/latest.mat');
+theta = mvnrnd(S.param_values, S.param_cov);   % one draw per trial, order in S.param_names
+% or use a row of S.bootstrap_samples
+```
+
+`det_sigma` describes checkerboard corners. A taxiway-light detector has its own noise (blooming,
+saturation, light size), so measure it separately. The corner number is a reference for the same optics.
+
+### Detection range
+
+How far away a target spans N pixels follows from the pixel angle: range = size / (N x IFOV). For example:
+
+```bash
+python camcal.py inspect --target-size 0.3 --min-pixels 3
+```
+
+This prints the range at the image center and the spread across the image, using the calibrated pixel
+angle at each point.
+
+## 6. Config reference
 
 `config.yaml` is optional. Command-line flags override it, and nothing ever writes to it. Unknown or
 mistyped keys stop the run immediately with a "did you mean" hint.
@@ -153,9 +281,11 @@ mistyped keys stop the run immediately with a "did you mean" hint.
 | `board.square_size_m` | `null` | Square edge in meters (optional) | `--square 0.024` |
 | `advanced.detector` | `classic` | `classic` or `sb` (OpenCV's sector-based detector) | `--detector` |
 | `advanced.frame_stride` | `null` | Video: analyse every Nth frame (`null`: about 8 per second) | `--stride` |
+| `advanced.fps` | `null` | Frame rate of an image folder saved from a video stream (or a video with a wrong header). `null`: the video's own rate; numbered images 24 fps | `--fps` |
 | `advanced.max_edge_width_px` | 4.0 | Reject blurrier boards; `null` turns the check off | `--max-edge-width` |
 | `advanced.max_frames` | 60 | Most views in one fit, picked for variety | `--max-frames` |
-| `advanced.workers` | `null` | Detection threads (`null`: CPU count, max 8) | `--workers` |
+| `advanced.bootstrap_resamples` | 100 | Bootstrap refits for the uncertainty (0 turns it off) | `--no-bootstrap` |
+| `advanced.workers` | `null` | Detection and bootstrap threads (`null`: CPU count, max 8) | `--workers` |
 | `advanced.yaml_matrix_format` | `flat` | `flat` (ROS standard) or `nested` | |
 | `advanced.strict_ros` | `false` | `true` writes only the 8 ROS `camera_info` keys | |
 | `advanced.record_device` | 0 | Camera number for `capture` and `record` | `--device` |
@@ -168,13 +298,15 @@ still saved as a standard `plumb_bob` file). It then keeps the pinhole model unl
 least 5% better. It rejects any fit with fx/fy outside 0.95-1.05 or a principal point more than 10% of the
 image from center.
 
-## 6. Output files
+## 7. Output files
 
 Each run creates `calib_out/<camera_name>/<YYYYMMDD_HHMMSS>/` containing:
 
 - `calibration.yaml`: the result (copied to `calib_out/<camera_name>/latest.yaml`)
 - `summary.txt`: the text printed at the end of the run
 - `report.png`: coverage map, error per frame, undistortion preview
+- `calibration.mat`, `intrinsics_uncertainty.csv`, `angle_uncertainty.csv`, `residuals.csv`,
+  `uncertainty.png`: the uncertainty outputs (section 5). `calibration.mat` is also copied to `latest.mat`.
 - `detections.npz`: saved board corners. Re-running on the same input with another model or `--max-frames`
   reuses them and finishes in seconds. Use `--no-cache` to force a re-scan.
 
@@ -200,12 +332,24 @@ source: video/1793996228.36232.avi
 opencv_version: 5.0.0
 camcal_version: 1.0.0
 created: '2026-11-30T12:08:22-05:00'
+frame_rate_fps: 24.0
+uncertainty:                   # section 5; abbreviated here
+  parameters: [fx, fy, cx, cy, k1, k2, p1, p2, k3]
+  values: [...]
+  sigma: [...]                 # 1-sigma, same order
+  sigma_from: 'bootstrap: 100 refits over 2 s chunks'
+  covariance: [[...], ...]     # 9 x 9
+  sigma_analytic: [...]
+  covariance_analytic: [[...], ...]
+  reprojection_px: {final_fit: {...}, held_out: {...}}
+  angles: {convention: ..., fov_deg: {...}, fov_sigma_deg: {...}, points: [...], max_over_image: {...}}
+  files: [intrinsics_uncertainty.csv, angle_uncertainty.csv, residuals.csv, calibration.mat, uncertainty.png]
 ```
 
 The first eight keys are the standard ROS `camera_info` file, so `camera_info_manager` can load it.
 `load_calibration()` also reads the old `calibrate_kb.yaml` and `macbook_calibration.yaml`.
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 | Problem | Fix |
 | --- | --- |
@@ -218,13 +362,15 @@ The first eight keys are the standard ROS `camera_info` file, so `camera_info_ma
 | "Fisheye solver: dropped ill-conditioned view" | One view was too extreme (nearly edge-on). It was removed automatically; nothing to do. |
 | POOR verdict | Run `capture` and follow its hints, especially coverage of the image corners and tilting the board. |
 | `cv2.imshow` errors | You have `opencv-python-headless`. Run `pip uninstall opencv-python-headless opencv-python` and then `pip install opencv-python`. |
-| Want to check the tests | `python -m pytest -q` (about 3 minutes), or `python -m pytest -q -m "not slow"` (under a minute). |
+| "Install scipy ... calibration.mat" | `pip install scipy`. Everything else works without it. |
+| Calibration takes long after "Estimating uncertainty" | The bootstrap refits 100 times. Use `--no-bootstrap` for a quick look. |
+| Want to check the tests | `python -m pytest -q` (about 4 minutes), or `python -m pytest -q -m "not slow"` (about a minute). |
 
 **Advanced: how many frames are enough?** `python camcal.py sweep <video> --board 10x7` fits with 5, 10,
 15... frames and plots training against held-out error (`sweep.png`). It prints a recommended
 `max_frames` and never writes a calibration file.
 
-## 8. Legacy script map
+## 9. Legacy script map
 
 The original scripts are in `legacy/` for reference.
 

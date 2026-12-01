@@ -95,8 +95,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "advanced": {
         "detector": "classic",
         "frame_stride": None,
+        "fps": None,
         "max_edge_width_px": 4.0,
         "max_frames": 60,
+        "bootstrap_resamples": 100,
         "workers": None,
         "yaml_matrix_format": "flat",
         "strict_ros": False,
@@ -235,6 +237,11 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     a = out["advanced"]
     a["detector"] = _check_choice("advanced.detector", a.get("detector", "classic"), DETECTORS)
     a["frame_stride"] = _check_int("advanced.frame_stride", a.get("frame_stride"), 1, 1000, allow_none=True)
+    a["fps"] = _check_float("advanced.fps", a.get("fps"), 0.0, 10000.0, allow_none=True)
+    boot = _check_int("advanced.bootstrap_resamples", a.get("bootstrap_resamples", 100), 0, 5000)
+    if 0 < boot < 20:
+        raise ConfigError(f"advanced.bootstrap_resamples must be 0 (off) or at least 20 (got {boot}).")
+    a["bootstrap_resamples"] = boot
     mew = a.get("max_edge_width_px")
     if isinstance(mew, str) and mew.strip().lower() in ("auto", "default"):
         mew = DEFAULT_CONFIG["advanced"]["max_edge_width_px"]
@@ -552,10 +559,12 @@ class FrameSource:
     Only the main thread reads from it; detection workers get finished frames.
     """
 
-    def __init__(self, source: os.PathLike, stride: Optional[int] = None):
+    def __init__(self, source: os.PathLike, stride: Optional[int] = None, fps: Optional[float] = None):
+        """fps: frame rate to assume (for image folders saved from a video stream, or a wrong video header)."""
         self.path = Path(source).expanduser()
         self.unreadable = 0
         self.timing_note: Optional[str] = None
+        self._fps_given = float(fps) if fps else None
         if self.path.is_dir():
             self.kind = "folder"
             self._init_folder()
@@ -577,8 +586,13 @@ class FrameSource:
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)  # approximate for some containers
         cap.release()
-        if not math.isfinite(fps) or fps <= 0 or fps > 1000:
-            self.timing_note = "The video did not report a frame rate; assumed 30 fps."
+        reported = fps if math.isfinite(fps) and 0 < fps <= 1000 else None
+        if self._fps_given is not None:
+            fps = self._fps_given
+            if reported is not None and abs(reported / fps - 1) > 0.01:
+                self.timing_note = f"Used {fps:g} fps (--fps) instead of the {reported:g} fps the video reports."
+        elif reported is None:
+            self.timing_note = "The video did not report a frame rate; assumed 30 fps (use --fps to set it)."
             fps = 30.0
         self.fps = fps
         self.total = total if total > 0 else None
@@ -593,7 +607,7 @@ class FrameSource:
             raise InputError(f"No images found in {self.path} (looked for {', '.join(sorted(IMAGE_EXTS))}).")
         self._files = files
         self.total = len(files)
-        self.fps = None
+        self.fps = self._fps_given
         self._times = None
         self.ordered = False
         self._numbered = False
@@ -604,6 +618,8 @@ class FrameSource:
                 times = [float(ts[p.name]) for p in files]
                 self._times = times
                 self.ordered = True
+                if self._fps_given is not None:
+                    self.timing_note = f"Frame times came from {TIMESTAMPS_FILE}; --fps was not needed."
             except (ValueError, KeyError, TypeError):
                 self._times = None
         if self._times is None:
@@ -611,9 +627,20 @@ class FrameSource:
             for p in files:
                 m = re.findall(r"\d+", p.stem)
                 nums.append(int(m[-1]) if m else None)
+            numbered = all(n is not None for n in nums) and len(set(nums)) == len(nums)
+            if self._fps_given is not None:
+                # The user says these are video frames: time = frame number / fps (or position / fps).
+                frame_no = nums if numbered else list(range(len(files)))
+                self._times = [n / self._fps_given for n in frame_no]
+                self.ordered = True
+                self._numbered = True
+                self.timing_note = (
+                    f"Images were treated as consecutive video frames at {self._fps_given:g} fps (--fps)"
+                    + ("." if numbered else ", in file-name order.")
+                )
+                return
             consecutive = False
-            if (all(n is not None for n in nums) and len(set(nums)) == len(nums)
-                    and len(nums) >= MIN_VIDEO_FOLDER_FRAMES):
+            if numbered and len(nums) >= MIN_VIDEO_FOLDER_FRAMES:
                 steps = np.diff(sorted(nums))
                 consecutive = float(np.median(steps)) <= 30 and float(np.max(steps)) <= 300
             if consecutive:
@@ -621,15 +648,16 @@ class FrameSource:
                 self.ordered = True
                 self._numbered = True
                 self.timing_note = (
-                    f"Numbered images were treated as consecutive video frames ({ASSUMED_FOLDER_FPS:g} fps), "
-                    "so neighbouring frames are never split between fitting and checking."
+                    f"Numbered images were treated as consecutive video frames at {ASSUMED_FOLDER_FPS:g} fps, "
+                    "so neighbouring frames are never split between fitting and checking. "
+                    "If they were recorded at another rate, pass it with --fps."
                 )
 
     def _auto_stride(self) -> int:
         if self.kind == "video":
             return max(1, int(round(self.fps / TARGET_ANALYSIS_FPS)))
         if self._numbered and self.total and self.total > 300:
-            return max(1, int(round(ASSUMED_FOLDER_FPS / TARGET_ANALYSIS_FPS)))
+            return max(1, int(round((self.fps or ASSUMED_FOLDER_FPS) / TARGET_ANALYSIS_FPS)))
         return 1
 
     # ---------------- info
@@ -815,6 +843,62 @@ def pixels_to_rays(points: Any, calib: CalibrationResult) -> np.ndarray:
     xy = undistort_normalized(points, calib)
     rays = np.column_stack([xy, np.ones(len(xy))])
     return rays / np.linalg.norm(rays, axis=1, keepdims=True)
+
+
+AZEL_CONVENTION = (
+    "Camera frame: x right, y down, z forward along the optical axis. "
+    "az = atan2(x, z), positive to the right; el = atan2(-y, sqrt(x^2 + z^2)), positive up. "
+    "az = el = 0 at the principal point (cx, cy). Angles in degrees."
+)
+
+
+def rays_to_azel(rays: Any) -> np.ndarray:
+    """Camera-frame direction vectors (N,3) -> (N,2) azimuth, elevation in degrees (see AZEL_CONVENTION)."""
+    r = np.asarray(rays, dtype=np.float64).reshape(-1, 3)
+    az = np.arctan2(r[:, 0], r[:, 2])
+    el = np.arctan2(-r[:, 1], np.hypot(r[:, 0], r[:, 2]))
+    return np.degrees(np.column_stack([az, el]))
+
+
+def azel_to_rays(azel_deg: Any) -> np.ndarray:
+    """(N,2) azimuth, elevation in degrees -> unit direction vectors (N,3) in the camera frame."""
+    a = np.radians(np.asarray(azel_deg, dtype=np.float64).reshape(-1, 2))
+    az, el = a[:, 0], a[:, 1]
+    return np.column_stack([np.cos(el) * np.sin(az), -np.sin(el), np.cos(el) * np.cos(az)])
+
+
+def pixels_to_azel(points: Any, calib: CalibrationResult) -> np.ndarray:
+    """Pixel coordinates (N,2) -> (N,2) azimuth, elevation in degrees (see AZEL_CONVENTION)."""
+    return rays_to_azel(pixels_to_rays(points, calib))
+
+
+def azel_to_pixels(azel_deg: Any, calib: CalibrationResult) -> np.ndarray:
+    """(N,2) azimuth, elevation in degrees -> pixel coordinates (N,2). NaN for directions behind the camera."""
+    rays = azel_to_rays(azel_deg)
+    out = np.full((len(rays), 2), np.nan)
+    ok = rays[:, 2] > 1e-9
+    if not np.any(ok):
+        return out
+    K = np.asarray(calib.K, dtype=np.float64)
+    D = np.asarray(calib.D, dtype=np.float64)
+    zero = np.zeros((3, 1))
+    if calib.is_fisheye:
+        p, _ = cv2.fisheye.projectPoints(rays[ok].reshape(1, -1, 3), zero, zero, K, D)
+    else:
+        p, _ = cv2.projectPoints(rays[ok], zero, zero, K, D)
+    out[ok] = np.asarray(p, dtype=np.float64).reshape(-1, 2)
+    return out
+
+
+def pixel_angular_size(points: Any, calib: CalibrationResult) -> np.ndarray:
+    """Angle one pixel spans at each point (N,2): horizontal, vertical, in degrees (the IFOV)."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    out = np.empty((len(p), 2))
+    for k, step in enumerate(([0.5, 0.0], [0.0, 0.5])):
+        a = pixels_to_rays(p - step, calib)
+        b = pixels_to_rays(p + step, calib)
+        out[:, k] = np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), np.sum(a * b, axis=1)))
+    return out
 
 
 def field_of_view(calib: CalibrationResult) -> Dict[str, float]:

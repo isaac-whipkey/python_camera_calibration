@@ -15,9 +15,11 @@ board:
 # advanced:
 #   detector: classic          # classic | sb
 #   frame_stride: null         # video: analyse every Nth frame (null = about 8 frames per second)
+#   fps: null                  # frame rate of an image folder saved from a video stream, e.g. 5
 #   max_edge_width_px: 4.0     # reject boards blurrier than this; null turns the check off
 #   max_frames: 60             # most views used in one fit (picked for variety)
-#   workers: null              # detection threads (null = CPU count, max 8)
+#   bootstrap_resamples: 100   # refits for the uncertainty estimate; 0 turns the bootstrap off
+#   workers: null              # detection and bootstrap threads (null = CPU count, max 8)
 #   yaml_matrix_format: flat   # flat (ROS standard) | nested
 #   strict_ros: false          # true = write only the 8 ROS camera_info keys
 #   record_device: 0           # camera number for capture and record

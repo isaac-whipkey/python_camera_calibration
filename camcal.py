@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 
 import calib_io as cio
+import calib_uncertainty as cu
 from calib_io import (
     CAMCAL_VERSION,
     CalibrationFailed,
@@ -106,7 +107,7 @@ def _info(msg: str) -> None:
 class _Progress:
     """tqdm when installed, otherwise a quiet line every ~10%."""
 
-    def __init__(self, total: Optional[int], desc: str, enabled: bool = True):
+    def __init__(self, total: Optional[int], desc: str, enabled: bool = True, unit: str = "frame"):
         self.n = 0
         self.total = total
         self.desc = desc
@@ -117,7 +118,7 @@ class _Progress:
             try:
                 from tqdm import tqdm  # type: ignore
 
-                self._bar = tqdm(total=total, desc=desc, unit="frame", leave=False, file=sys.stderr)
+                self._bar = tqdm(total=total, desc=desc, unit=unit, leave=False, file=sys.stderr)
             except ImportError:
                 _info(f"{desc}...")
 
@@ -507,7 +508,7 @@ class Dataset:
         return np.array([(self.cols - 1) / 2.0 * self.square, (self.rows - 1) / 2.0 * self.square, 0.0])
 
 
-PLUMB_BOB_NO_TANGENTIAL = "plumb_bob_notan"  # internal candidate: p1 = p2 = 0
+PLUMB_BOB_NO_TANGENTIAL = cu.NOTAN  # internal candidate: p1 = p2 = 0
 
 
 def saved_model(model: str) -> str:
@@ -751,6 +752,9 @@ class Validation:
     n_posed: int
     n_total: int
     left_out: List[Tuple[str, float]]  # (frame_id, per-view RMS) of held-out views not counted
+    # per-corner residuals (detected - projected) of every posed view, and which views were left out
+    residuals: Dict[int, np.ndarray] = dataclasses.field(default_factory=dict)
+    left_out_positions: List[int] = dataclasses.field(default_factory=list)
 
 
 def robust_validation(model: str, ds: Dataset, positions: Sequence[int], K: np.ndarray, D: np.ndarray) -> Optional[Validation]:
@@ -759,7 +763,7 @@ def robust_validation(model: str, ds: Dataset, positions: Sequence[int], K: np.n
     Views failing the training outlier rule (above max(1 px, 3 x median)) are left out, at most 10%
     of them, worst first, and listed so the summary can say so.
     """
-    errs = []  # (position, squared errors per corner)
+    errs = []  # (position, squared errors per corner, detected - projected)
     for i in positions:
         pose = solve_pose(model, ds, ds.corners(i), K, D)
         if pose is None:
@@ -767,10 +771,10 @@ def robust_validation(model: str, ds: Dataset, positions: Sequence[int], K: np.n
         d = project_points(model, ds.obj, pose[0], pose[1], K, D) - ds.corners(i)
         e = np.sum(d * d, axis=1)
         if np.all(np.isfinite(e)):
-            errs.append((i, e))
+            errs.append((i, e, -d))
     if not errs:
         return None
-    per = np.array([math.sqrt(float(np.mean(e))) for _, e in errs])
+    per = np.array([math.sqrt(float(np.mean(e))) for _, e, _ in errs])
     thr = max(OUTLIER_MIN_PX, OUTLIER_MEDIAN_MULT * float(np.median(per)))
     cap = max(1, int(math.floor(OUTLIER_MAX_DROP_FRAC * len(errs))))
     drop = [j for j in np.argsort(-per) if per[j] > thr][:cap]
@@ -780,6 +784,8 @@ def robust_validation(model: str, ds: Dataset, positions: Sequence[int], K: np.n
         rms=rms_of(keep), rms_all=rms_of(range(len(errs))), typical=float(np.median(per)),
         n_used=len(keep), n_posed=len(errs), n_total=len(list(positions)),
         left_out=[(ds.dets[errs[j][0]].frame_id, float(per[j])) for j in sorted(drop, key=lambda j: -per[j])],
+        residuals={i: r for i, _e, r in errs},
+        left_out_positions=[errs[j][0] for j in drop],
     )
 
 
@@ -1003,6 +1009,8 @@ def load_or_detect(cfg: Dict[str, Any], source: cio.FrameSource, use_cache: bool
         "opencv": cio.opencv_version(),
         "detect_version": DETECT_VERSION,
     }
+    if a.get("fps"):
+        key_src["fps"] = a["fps"]  # frame times are stored with the detections
     cache_key = json.dumps(key_src, sort_keys=True)
     if use_cache:
         hit = cio.find_cached_detections(cfg["output_dir"], cache_key)
@@ -1044,6 +1052,91 @@ def _save_cache(path: Path, dets: List[Detection], counts: Dict[str, Any], size:
     cio.save_detections(path, arrays, meta)
 
 
+def estimate_uncertainty(cfg: Dict[str, Any], ds: Dataset, model: str, final: SelectedFit, winner: Candidate,
+                         calib: CalibrationResult, progress: bool = True) -> cu.UncertaintyReport:
+    """Covariance of the saved intrinsics, residual statistics and angle accuracy (see calib_uncertainty)."""
+    a = cfg["advanced"]
+    fit = final.fit
+    W, H = ds.image_size
+    corners = [ds.corners(i) for i in final.selected]
+    lay = cu.ParamLayout.for_model(model, fit.D)
+    notes: List[str] = []
+    analytic = cu.analytic_covariance(model, ds.obj, corners, fit.K, fit.D, fit.rvecs, fit.tvecs)
+    if analytic is None:
+        notes.append("The analytic covariance could not be computed (the views do not pin every parameter down).")
+    boot = None
+    groups, unit = cu.time_groups([ds.dets[i].timestamp for i in final.selected], VAL_CHUNK_S)
+    n_boot = int(a["bootstrap_resamples"])
+    if n_boot > 0:
+        bar = _Progress(n_boot, "Estimating uncertainty", progress, unit="refit")
+        try:
+            boot, why = cu.bootstrap_covariance(model, ds.obj, corners, ds.image_size, fit.K, fit.D, groups, n_boot,
+                                                seed=SEED, workers=a["workers"] or default_workers(),
+                                                on_done=bar.update)
+        finally:
+            bar.close()
+        if why:
+            notes.append(why[0].upper() + why[1:] + ".")
+
+    final_res = cu.ResidualSet(
+        "final_fit", [ds.dets[i].frame_id for i in final.selected], corners,
+        [ds.corners(i) - project_points(model, ds.obj, r, t, fit.K, fit.D) for i, r, t in zip(final.selected, fit.rvecs, fit.tvecs)],
+        [False] * len(final.selected),
+    )
+    sets = [final_res]
+    v = winner.val
+    if v is not None and v.residuals:
+        pos = list(v.residuals)
+        sets.append(cu.ResidualSet("held_out", [ds.dets[i].frame_id for i in pos], [ds.corners(i) for i in pos],
+                                   [v.residuals[i] for i in pos], [i in set(v.left_out_positions) for i in pos]))
+    cx, cy = float(fit.K[0, 2]), float(fit.K[1, 2])
+    r_max = max(math.hypot(x - cx, y - cy) for x in (0.0, W - 1.0) for y in (0.0, H - 1.0))
+    stats = {s.name: cu.residual_stats(s, (cx, cy), r_max) for s in sets}
+    if stats.get("held_out"):
+        sig_uv = (stats["held_out"]["rms_du"], stats["held_out"]["rms_dv"])
+        sig_from = "held-out corner residuals, RMS per axis"
+    elif analytic is not None:
+        sig_uv = (analytic["pixel_sigma"], analytic["pixel_sigma"])
+        sig_from = "final-fit residuals, corrected for the fitted parameters (no views were held out)"
+    else:
+        sig_uv = (stats["final_fit"]["rms_du"], stats["final_fit"]["rms_dv"])
+        sig_from = "final-fit residuals (no views were held out; optimistic)"
+    cov = boot["cov"] if boot is not None else (analytic["cov"] if analytic is not None else None)
+    angles = cu.angle_uncertainty(calib, lay, cov, sig_uv) if cov is not None else None
+    rep = cu.UncertaintyReport(calib, model, lay, lay.pack(fit.K, fit.D), analytic, boot, unit, notes, sets, stats,
+                               sig_uv, sig_from, angles)
+    ratio_note = cu.compute_ratio_note(rep)
+    if ratio_note:
+        rep.notes.append(ratio_note)
+    return rep
+
+
+def write_uncertainty_files(rep: cu.UncertaintyReport, run_dir: Path, make_plot: bool,
+                            mat_extra: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+    """Writes the CSV, MATLAB and plot files. Returns (file names written, notes)."""
+    files: List[str] = []
+    notes: List[str] = []
+    rep.write_intrinsics_csv(run_dir / cu.FILES["intrinsics"])
+    files.append(cu.FILES["intrinsics"])
+    if rep.angles is not None:
+        rep.write_angles_csv(run_dir / cu.FILES["angles"])
+        files.append(cu.FILES["angles"])
+    rep.write_residuals_csv(run_dir / cu.FILES["residuals"])
+    files.append(cu.FILES["residuals"])
+    mat_note = rep.write_mat(run_dir / cu.FILES["mat"], mat_extra)
+    if mat_note:
+        notes.append(mat_note)
+    else:
+        files.append(cu.FILES["mat"])
+    if make_plot and rep.angles is not None:
+        try:
+            rep.plot(run_dir / cu.FILES["plot"], _pyplot(), text=C_TEXT, text2=C_TEXT2, accent=C_BLUE)
+            files.append(cu.FILES["plot"])
+        except Exception as e:  # a nice-to-have; never fail the run for it
+            _err(f"Note: could not draw {cu.FILES['plot']} ({type(e).__name__}: {e}).")
+    return files, notes
+
+
 def run_calibration(
     cfg: Dict[str, Any],
     source_path: os.PathLike,
@@ -1054,7 +1147,7 @@ def run_calibration(
     """The whole `calibrate` command. Never writes outside cfg['output_dir']."""
     b, a = cfg["board"], cfg["advanced"]
     cols, rows = b["cols"], b["rows"]
-    source = cio.FrameSource(source_path, a["frame_stride"])
+    source = cio.FrameSource(source_path, a["frame_stride"], a["fps"])
     dets, counts, image_size, cache_hit, cache_info = load_or_detect(cfg, source, use_cache, progress)
     run_dir = _make_run_dir(cfg["output_dir"], cfg["camera_name"])
     _save_cache(run_dir / cio.CACHE_FILE, dets, counts, image_size, cache_info["cache_key"], source)
@@ -1155,14 +1248,44 @@ def run_calibration(
         reprojection_error_rms=fit.rms, validation_rms=winner.val_rms,
         images_used=len(final.selected), metadata=meta,
     )
+    if source.fps:
+        meta["frame_rate_fps"] = round(float(source.fps), 6)
     if winner.val is not None:
         meta["validation_views"] = winner.val.n_used
         if winner.val.left_out:
             meta["validation_rms_all_views"] = round(winner.val.rms_all, 6)
             meta["validation_views_left_out"] = [f for f, _ in winner.val.left_out]
+
+    # ---------------- uncertainty (never fails the run)
+    unc: Optional[cu.UncertaintyReport] = None
+    unc_files: List[str] = []
+    unc_notes: List[str] = []
+    try:
+        unc = estimate_uncertainty(cfg, ds, model, final, winner, result, progress)
+        mat_extra = {
+            "reprojection_rms_px": fit.rms,
+            "validation_rms_px": np.nan if winner.val_rms is None else winner.val_rms,
+            "model_selected_by": reason,
+            "frames_used": np.array(meta["frames_used"], dtype=object),
+            "source": meta["source"],
+            "created": meta["created"],
+            "camcal_version": CAMCAL_VERSION,
+            "opencv_version": cio.opencv_version(),
+            "frame_rate_fps": float(source.fps) if source.fps else np.nan,
+        }
+        unc_files, unc_notes = write_uncertainty_files(unc, run_dir, make_report, mat_extra)
+        meta["uncertainty"] = unc.yaml_section(unc_files)
+        meta["uncertainty"]["folder"] = _source_label(run_dir)
+        unc_notes = unc.notes + unc_notes
+    except Exception as e:  # report it, keep the calibration
+        unc = None
+        unc_notes = [f"Uncertainty could not be estimated ({type(e).__name__}: {e})."]
+
     yaml_path = cio.save_calibration(result, run_dir / "calibration.yaml", a["yaml_matrix_format"], a["strict_ros"])
     latest = Path(cfg["output_dir"]) / cfg["camera_name"] / "latest.yaml"
     shutil.copyfile(yaml_path, latest)
+    if cu.FILES["mat"] in unc_files:
+        shutil.copyfile(run_dir / cu.FILES["mat"], latest.with_name("latest.mat"))
 
     # ---------------- summary
     lines: List[str] = []
@@ -1234,6 +1357,8 @@ def run_calibration(
         if not stability["stable"]:
             lines.append("  ! Unstable: capture more varied views.")
             fixes.append("capture more varied views")
+    if unc is not None:
+        lines.extend(unc.summary_lines())
     for lost in dict.fromkeys(x for x in (winner.sf.coverage_lost, final.coverage_lost) if x):
         warnings.append(f"Outlier pruning removed every view in {lost}.")
     if final_problems:
@@ -1255,6 +1380,7 @@ def run_calibration(
         warnings.append("No square size given: K and D are unaffected; board poses are in square units.")
     for n in dict.fromkeys(winner.sf.fit.notes + fit.notes):
         warnings.append("Fisheye solver: " + n + ".")
+    warnings.extend(unc_notes)
     if warnings:
         lines.append("")
         lines.extend(f"Note: {w}" for w in warnings)
@@ -1272,7 +1398,9 @@ def run_calibration(
         nxt = f"Ready to use: load {latest} with calib_io.load_calibration()."
     lines.append(f"Next step: {nxt}")
     lines.append(f"Saved {yaml_path}")
-    lines.append(f"Latest copy {latest}")
+    if unc_files:
+        lines.append(f"Uncertainty files in {run_dir}: {', '.join(unc_files)}")
+    lines.append(f"Latest copy {latest}" + (" (and latest.mat)" if cu.FILES["mat"] in unc_files else ""))
     summary = "\n".join(lines) + "\n"
     (run_dir / "summary.txt").write_text(summary, encoding="utf-8")
 
@@ -1379,7 +1507,7 @@ def save_report_png(path: Path, ds: Dataset, final: SelectedFit, cell_counts: np
 def run_sweep(cfg: Dict[str, Any], source_path: os.PathLike, use_cache: bool = True, progress: bool = True) -> Tuple[Path, int, str]:
     """Validation RMS vs number of frames. Diagnostic only: never writes a calibration file."""
     b, a = cfg["board"], cfg["advanced"]
-    source = cio.FrameSource(source_path, a["frame_stride"])
+    source = cio.FrameSource(source_path, a["frame_stride"], a["fps"])
     dets, counts, image_size, _hit, info = load_or_detect(cfg, source, use_cache, progress)
     run_dir = _make_run_dir(cfg["output_dir"], cfg["camera_name"], "_sweep")
     _save_cache(run_dir / cio.CACHE_FILE, dets, counts, image_size, info["cache_key"], source)
@@ -2025,29 +2153,88 @@ def find_latest_calibration(cfg: Dict[str, Any]) -> Path:
     raise InputError(f"No calibration found in {root}. Run `python camcal.py capture` or `calibrate` first.")
 
 
-def run_inspect(cfg: Dict[str, Any], path: Optional[str], image: Optional[str], balance: float, fov_scale: float) -> str:
+def _inspect_uncertainty(unc: Dict[str, Any]) -> Dict[str, Any]:
+    """name -> sigma from a saved uncertainty section (empty if it is missing or malformed)."""
+    try:
+        return {str(n): float(s) for n, s in zip(unc["parameters"], unc["sigma"])}
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
+def run_inspect(cfg: Dict[str, Any], path: Optional[str], image: Optional[str], balance: float, fov_scale: float,
+                target_size: Optional[float] = None, min_pixels: float = 1.0) -> str:
     p = Path(path) if path else find_latest_calibration(cfg)
     calib = cio.load_calibration(p)
     K, D = calib.K, calib.D
     fov = cio.field_of_view(calib)
+    unc = calib.metadata.get("uncertainty") if isinstance(calib.metadata.get("uncertainty"), dict) else {}
+    sig = _inspect_uncertainty(unc)
+    ang = unc.get("angles") if isinstance(unc.get("angles"), dict) else {}
+    pm = lambda n, v, f=".2f": f"{v:{f}}" + (f" ± {sig[n]:{f}}" if n in sig else "")  # noqa: E731
+    d_names = (cu.FISHEYE_D_NAMES if calib.is_fisheye else cu.PINHOLE_D_NAMES)[: np.asarray(D).size]
+    dist = ", ".join(f"{n} {v:.5g}" + (f" ± {sig[n]:.2g}" if n in sig else "") for n, v in zip(d_names, np.asarray(D).ravel()))
+    fov_sig = ang.get("fov_sigma_deg") or {}
+    fov_txt = ", ".join(f"{k} {v:.2f}" + (f" ± {fov_sig[k]:.2f}" if isinstance(fov_sig.get(k), (int, float)) else "") + " deg"
+                        for k, v in fov.items() if math.isfinite(v))
     lines = [
         f"Calibration   {p}",
         f"Camera        {calib.camera_name}  ({calib.image_width}x{calib.image_height})",
         f"Model         {calib.model}" + (f"  ({calib.metadata['model_selected_by']})" if calib.metadata.get("model_selected_by") else ""),
-        f"fx, fy        {K[0, 0]:.2f}, {K[1, 1]:.2f} px",
-        f"cx, cy        {K[0, 2]:.2f}, {K[1, 2]:.2f} px",
-        "Distortion    " + ", ".join(f"{v:.6g}" for v in np.asarray(D).ravel()),
-        "Field of view " + ", ".join(f"{k} {v:.1f} deg" for k, v in fov.items() if math.isfinite(v)),
+        f"fx, fy        {pm('fx', K[0, 0])}, {pm('fy', K[1, 1])} px",
+        f"cx, cy        {pm('cx', K[0, 2])}, {pm('cy', K[1, 2])} px",
+        f"Distortion    {dist}",
+        f"Field of view {fov_txt}",
     ]
+    if sig:
+        lines.append(f"  (± values are 1-sigma, {unc.get('sigma_from', 'see the uncertainty section')})")
+    center = np.array([[K[0, 2], K[1, 2]]])
+    W, H = calib.image_size
+    uu, vv = np.meshgrid(np.linspace(0, W - 1, 33), np.linspace(0, H - 1, max(2, round(33 * H / W))))
+    ifov_grid = np.max(cio.pixel_angular_size(np.column_stack([uu.ravel(), vv.ravel()]), calib), axis=1)
+    ifov_c = float(np.max(cio.pixel_angular_size(center, calib)))
+    lines.append(f"Pixel angle   {math.radians(ifov_c) * 1000:.3f} mrad ({ifov_c:.4f} deg) at the center, "
+                 f"{math.radians(np.nanmin(ifov_grid)) * 1000:.3f}-{math.radians(np.nanmax(ifov_grid)) * 1000:.3f} "
+                 "mrad across the image")
+    pts = {pt.get("name"): pt for pt in ang.get("points", []) if isinstance(pt, dict)}
+    mx = ang.get("max_over_image") or {}
+    c = pts.get("center")
+    try:
+        if c:
+            lines.append(f"Angle 1-sigma calibration, camera frame:      az {c['cal_sigma_az_deg']:.4f}, el "
+                         f"{c['cal_sigma_el_deg']:.4f} deg at the center; up to "
+                         f"{max(mx['cal_sigma_az_deg'], mx['cal_sigma_el_deg']):.4f} deg")
+            lines.append(f"              calibration, rotation removed: az {c['rel_sigma_az_deg']:.4f}, el "
+                         f"{c['rel_sigma_el_deg']:.4f} deg at the center; up to "
+                         f"{max(mx['rel_sigma_az_deg'], mx['rel_sigma_el_deg']):.4f} deg")
+            lines.append(f"              corner noise: az {c['det_sigma_az_deg']:.4f}, el {c['det_sigma_el_deg']:.4f} deg "
+                         f"at the center (from {ang.get('detection_sigma_from', 'corner residuals')})")
+    except (KeyError, TypeError, ValueError):
+        pass
     if calib.validation_rms is not None:
         lines.append(f"Held-out RMS  {calib.validation_rms:.3f} px")
     if calib.reprojection_error_rms is not None:
         lines.append(f"Fit RMS       {calib.reprojection_error_rms:.3f} px")
+    ho = (unc.get("reprojection_px") or {}).get("held_out") if isinstance(unc.get("reprojection_px"), dict) else None
+    if isinstance(ho, dict) and "p95" in ho:
+        lines.append(f"  held-out per axis: u {ho['rms_du']:.3f} px, v {ho['rms_dv']:.3f} px RMS; "
+                     f"95% of corners within {ho['p95']:.2f} px")
     if calib.images_used is not None:
         lines.append(f"Frames used   {calib.images_used}")
     for k in ("board", "created", "opencv_version", "source"):
         if k in calib.metadata:
             lines.append(f"{k.replace('_', ' ').capitalize():<13} {calib.metadata[k]}")
+    if isinstance(calib.metadata.get("frame_rate_fps"), (int, float)):
+        lines.append(f"Frame rate    {calib.metadata['frame_rate_fps']:g} fps")
+    if target_size is not None:
+        r_c = cu.detection_range_m(target_size, min_pixels, ifov_c)
+        r_g = cu.detection_range_m(target_size, min_pixels, ifov_grid)
+        lines.append(
+            f"Range bound   a {target_size:g} m target spans {min_pixels:g} px out to about {r_c:,.0f} m at the center "
+            f"({np.nanmin(r_g):,.0f}-{np.nanmax(r_g):,.0f} m across the image); "
+            "range = size / (pixels x pixel angle)"
+        )
+    if unc.get("files"):
+        lines.append(f"Uncertainty   {unc.get('folder', p.parent)}: " + ", ".join(str(f) for f in unc["files"]))
     if image:
         img = cv2.imread(str(image), cv2.IMREAD_COLOR)
         if img is None:
@@ -2088,11 +2275,14 @@ def overrides_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "max_edge_width": "advanced.max_edge_width_px",
         "stride": "advanced.frame_stride",
         "workers": "advanced.workers",
+        "fps": "advanced.fps",
     }
     for attr, key in mapping.items():
         v = getattr(args, attr, None)
         if v is not None:
             o[key] = v
+    if getattr(args, "no_bootstrap", False):
+        o["advanced.bootstrap_resamples"] = 0
     return o
 
 
@@ -2146,6 +2336,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-mirror", action="store_true",
                    help="do not mirror the preview (use when the camera faces away from you)")
     s.add_argument("--no-window", action="store_true", help="no preview window (for testing with a video file)")
+    s.add_argument("--no-bootstrap", dest="no_bootstrap", action="store_true",
+                   help="skip the bootstrap refits (uncertainty from the analytic estimate only; faster)")
     s.add_argument("--limit-frames", type=int, help=argparse.SUPPRESS)
     _add_settings(s)
 
@@ -2155,7 +2347,10 @@ def build_parser() -> argparse.ArgumentParser:
                        epilog="example:\n  python camcal.py calibrate video/run.avi --board 10x7")
     s.add_argument("source", help="video file or folder of images")
     s.add_argument("--no-cache", action="store_true", help="re-scan the video even if detections were saved before")
-    s.add_argument("--no-report", action="store_true", help="skip report.png")
+    s.add_argument("--no-report", action="store_true", help="skip report.png and uncertainty.png")
+    s.add_argument("--no-bootstrap", dest="no_bootstrap", action="store_true",
+                   help="skip the bootstrap refits (uncertainty from the analytic estimate only; faster)")
+    s.add_argument("--fps", help="frame rate of an image folder saved from a video stream (e.g. 5)")
     _add_settings(s)
 
     s = sub.add_parser("inspect", help="show a calibration", formatter_class=fmt,
@@ -2166,6 +2361,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--image", help="also undistort this image")
     s.add_argument("--balance", type=float, default=0.0, help="0 = crop to valid pixels (default), 1 = keep everything")
     s.add_argument("--fov-scale", dest="fov_scale", type=float, default=1.0, help="fisheye only: >1 zooms out")
+    s.add_argument("--target-size", dest="target_size", type=float, metavar="METERS",
+                   help="print the range at which a target this size spans --min-pixels pixels")
+    s.add_argument("--min-pixels", dest="min_pixels", type=float, default=1.0, metavar="N",
+                   help="pixels the target must span for --target-size (default 1)")
     _add_settings(s, solver=False)
 
     s = sub.add_parser("record", help="record a plain video", formatter_class=fmt,
@@ -2194,6 +2393,7 @@ def build_parser() -> argparse.ArgumentParser:
                        epilog="example:\n  python camcal.py sweep video/run.avi --board 10x7")
     s.add_argument("source", help="video file or folder of images")
     s.add_argument("--no-cache", action="store_true", help="re-scan instead of using saved detections")
+    s.add_argument("--fps", help="frame rate of an image folder saved from a video stream (e.g. 5)")
     _add_settings(s)
     return p
 
@@ -2227,7 +2427,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(text, end="")
             return 0
         if args.command == "inspect":
-            print(run_inspect(cfg, args.calibration, args.image, args.balance, args.fov_scale), end="")
+            if args.target_size is not None and not (args.target_size > 0 and args.min_pixels > 0):
+                raise ConfigError("--target-size and --min-pixels must be greater than 0.")
+            print(run_inspect(cfg, args.calibration, args.image, args.balance, args.fov_scale,
+                              args.target_size, args.min_pixels), end="")
             return 0
         if args.command == "board":
             b = cfg["board"]
