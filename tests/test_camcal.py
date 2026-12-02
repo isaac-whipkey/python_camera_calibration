@@ -1021,6 +1021,11 @@ def test_k6_check_verifies_a_good_calibration_and_pages_the_plots(tmp_path, caps
     assert res.grades["coverage"] == "GOOD" and res.grades["pattern"] == "GOOD" and res.ratio < 1.5
     assert res.mean < res.rms  # mean is MATLAB's number, a little below the RMS
     assert (res.out_dir / "check.png").is_file() and (res.out_dir / "check_2.png").is_file()  # 7 photos a page
+    for v in res.views:  # each photo has a full-resolution close-up around its worst corner
+        zx, zy = v.zoom_origin
+        k = int(np.argmax(v.err))
+        assert v.zoom is not None and zx <= v.corners[k, 0] <= zx + v.zoom.shape[1]
+        assert zy <= v.corners[k, 1] <= zy + v.zoom.shape[0]
     assert "Training (the calibration fit)" in res.summary and re.search(r"Training .*\d\.\d\d\s+\d\.\d\d\s+\d+", res.summary)
 
 

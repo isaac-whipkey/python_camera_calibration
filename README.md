@@ -189,7 +189,8 @@ It saves `check.png` (7 photos per page; more pages as `check_2.png`...), `poses
 | --- | --- |
 | `check.png`, left | Detected corners and the corners K and D predict (orange arrows = error, magnified) |
 | `check.png`, middle | The same prediction with distortion turned off (D = 0): the misses toward the edges are what D corrects |
-| `check.png`, right | The photo undistorted with K and D, with straight lines through each row and column |
+| `check.png`, third | The photo undistorted with K and D, with straight lines through each row and column |
+| `check.png`, right | Close-up of the worst corner, MATLAB style: detected (green circle) and reprojected (red plus), one block per pixel |
 | `poses.png` | The camera and each board in 3-D, from above and from the side (like MATLAB's `showExtrinsics`) |
 
 Arrows that all point the same way in one part of the image mean the lens model is wrong there, not just

@@ -1951,7 +1951,9 @@ def run_capture(cfg: Dict[str, Any], device: Any, show_window: bool = True, cali
     H, W = first.shape[:2]
     out_dir = Path("captures") / f"{cfg['camera_name']}_{cio.run_stamp()}"
     session = CaptureSession(b["cols"], b["rows"], (W, H), out_dir, a["max_edge_width_px"])
-    _info(f"Camera gives {W}x{H}. A calibration is only valid at this resolution and focus setting.")
+    _info(f"Opened camera {device} ({W}x{H}). A calibration is only valid at this resolution and focus setting.")
+    _info("  (capture opens webcams and cameras your computer sees as one. Machine-vision cameras such as a "
+          "Blackfly or Oryx do not show up here: record them in SpinView, then run calibrate on the folder.)")
     _info(f"Views will be saved to {out_dir}. Hold the board still in each new position; the window shows what to do next.")
     win = "camcal capture"
     t0 = time.monotonic()
@@ -2314,6 +2316,8 @@ class CheckView:
     undist_preview: Optional[np.ndarray] = None
     undist_corners: Optional[np.ndarray] = None  # in undistorted-image pixels (full size)
     scale: float = 1.0
+    zoom: Optional[np.ndarray] = None  # RGB close-up around the worst corner, full resolution
+    zoom_origin: Tuple[int, int] = (0, 0)  # its top-left pixel in the photo
 
     @property
     def err(self) -> np.ndarray:
@@ -2445,6 +2449,15 @@ def analyze_check_views(calib: CalibrationResult, dets: Sequence[Detection], col
             v.undist_preview = cv2.cvtColor(shrink(und.undistort(img)), cv2.COLOR_BGR2RGB)
             v.undist_corners = _to_pixels(xy, und.new_camera_matrix)
             v.scale = s
+            # close-up of the worst corner and its neighbours, at full resolution
+            k = int(np.argmax(v.err))
+            g = c.reshape(rows, cols, 2)
+            spacing = float(np.median(np.hypot(*np.diff(g, axis=1).reshape(-1, 2).T)))
+            half = int(max(8, round(0.8 * spacing)))  # the worst corner and its nearest neighbours
+            x0 = int(np.clip(round(c[k, 0]) - half, 0, max(0, img.shape[1] - 2 * half)))
+            y0 = int(np.clip(round(c[k, 1]) - half, 0, max(0, img.shape[0] - 2 * half)))
+            v.zoom = cv2.cvtColor(img[y0:y0 + 2 * half, x0:x0 + 2 * half], cv2.COLOR_BGR2RGB)
+            v.zoom_origin = (x0, y0)
         views.append(v)
     return views, notes
 
@@ -2455,9 +2468,11 @@ def save_check_png(path: Path, views: Sequence[CheckView], calib: CalibrationRes
     W, H = calib.image_size
     n = len(views)
     mag = mag or _magnify_for(views, W)
-    fig_w = 18.0
-    row_h = fig_w / 3.0 * H / W + 0.75
-    fig, axes = plt.subplots(n, 3, figsize=(fig_w, row_h * n), squeeze=False)
+    unit = 6.0  # inches per photo panel
+    fig_w = 3 * unit + unit * H / W  # three photo panels and a square close-up
+    row_h = unit * H / W + 0.75
+    fig, axes = plt.subplots(n, 4, figsize=(fig_w, row_h * n), squeeze=False,
+                             gridspec_kw={"width_ratios": [1, 1, 1, H / W]})
     fig.patch.set_facecolor("white")
     dot = dict(s=10, facecolors="white", edgecolors=C_TEXT, linewidths=0.6, zorder=3)
     for i, v in enumerate(views):
@@ -2471,6 +2486,10 @@ def save_check_png(path: Path, views: Sequence[CheckView], calib: CalibrationRes
         ax.quiver(p[:, 0], p[:, 1], dd[:, 0], dd[:, 1], angles="xy", scale_units="xy", scale=1, color=C_ORANGE,
                   width=0.0035, headwidth=4, zorder=4)
         ax.scatter(c[:, 0], c[:, 1], **dot)
+        if v.zoom is not None:  # where the close-up comes from
+            zx, zy = v.zoom_origin
+            ax.add_patch(plt.Rectangle((zx * s, zy * s), v.zoom.shape[1] * s, v.zoom.shape[0] * s, fill=False,
+                                       edgecolor=C_TEXT, linewidth=1.2, zorder=5))
         ax.set_title(f"{first + i}. {v.frame_id}: K and D predict the corners to {v.rms:.2f} px RMS, max {float(v.err.max()):.2f} px\n"
                      f"(orange arrows = error, magnified x{mag})", fontsize=9, color=C_TEXT)
         # 2. what the distortion does: the same prediction with D = 0
@@ -2501,10 +2520,29 @@ def save_check_png(path: Path, views: Sequence[CheckView], calib: CalibrationRes
         ax.set_title(f"Undistorted with K and D: rows and columns within {v.straight_after:.2f} px of straight\n"
                      f"(in the photo: {v.straight_before:.2f} px; green = straight lines through the corners)",
                      fontsize=9, color=C_TEXT)
-        for ax in axes[i]:
+        for ax in axes[i][:3]:
             ax.set_xlim(0, W * s)
             ax.set_ylim(H * s, 0)
             ax.axis("off")
+        # 4. close-up: detected (o) and reprojected (+) points, MATLAB style, one block = one image pixel
+        ax = axes[i, 3]
+        if v.zoom is not None:
+            zx, zy = v.zoom_origin
+            zh, zw = v.zoom.shape[:2]
+            ax.imshow(v.zoom, extent=(zx - 0.5, zx + zw - 0.5, zy + zh - 0.5, zy - 0.5), interpolation="nearest")
+            m = ((v.corners[:, 0] >= zx - 0.5) & (v.corners[:, 0] <= zx + zw - 0.5)
+                 & (v.corners[:, 1] >= zy - 0.5) & (v.corners[:, 1] <= zy + zh - 0.5))
+            ax.scatter(v.corners[m, 0], v.corners[m, 1], s=80, facecolors="none", edgecolors=C_GREEN,
+                       linewidths=1.8, label="detected", zorder=4)
+            ax.scatter(v.pred[m, 0], v.pred[m, 1], s=80, marker="+", color=C_RED, linewidths=1.8,
+                       label="reprojected", zorder=5)
+            ax.set_xlim(zx - 0.5, zx + zw - 0.5)
+            ax.set_ylim(zy + zh - 0.5, zy - 0.5)
+            ax.legend(loc="lower right", fontsize=7, framealpha=0.9, borderpad=0.4, handletextpad=0.3)
+            ax.set_title(f"Close-up of the worst corner (box at left)\n{float(v.err.max()):.2f} px apart; "
+                         "each block is one pixel", fontsize=9, color=C_TEXT)
+        ax.set_xticks([])
+        ax.set_yticks([])
     total = total or n
     part = f" (photos {first}-{first + n - 1} of {total})" if total > n else ""
     fig.suptitle(f"{calib.camera_name}: what K and D do on {total} new photo(s){part}", fontsize=13, color=C_TEXT)
