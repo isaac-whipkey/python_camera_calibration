@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import os
 import sys
 import time
@@ -81,8 +82,11 @@ def board_image(cols, rows, S=40):
     return img
 
 
-def render_views(folder, n, cols, rows, size=(640, 480), seed=0, start=0):
-    """Write n synthetic photos of a cols x rows board (inner corners) into folder."""
+def render_views(folder, n, cols, rows, size=(640, 480), seed=0, start=0, pos=(0.35, 0.65), dist=(0.45, 0.65)):
+    """Write n synthetic photos of a cols x rows board (inner corners) into folder.
+
+    pos: range of the board center as a fraction of the image; dist: range of distances (m).
+    """
     folder.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
     w, h = size
@@ -99,9 +103,9 @@ def render_views(folder, n, cols, rows, size=(640, 480), seed=0, start=0):
         R = cv2.Rodrigues(np.array([math.cos(phi), math.sin(phi), 0.0]) * ang)[0]
         R = R @ cv2.Rodrigues(np.array([0.0, 0.0, math.radians(rng.uniform(-20, 20))]))[0]
         center = np.array([(cols + 3) * sq / 2 - 2 * sq, (rows + 3) * sq / 2 - 2 * sq, 0.0])
-        u, v = rng.uniform(0.35 * w, 0.65 * w), rng.uniform(0.35 * h, 0.65 * h)
+        u, v = rng.uniform(pos[0] * w, pos[1] * w), rng.uniform(pos[0] * h, pos[1] * h)
         ray = np.linalg.inv(K) @ np.array([u, v, 1.0])
-        t = ray / ray[2] * rng.uniform(0.45, 0.65) - R @ center
+        t = ray / ray[2] * rng.uniform(*dist) - R @ center
         Hm = K @ np.column_stack([R[:, 0], R[:, 1], t]) @ A
         corners = cv2.perspectiveTransform(outline.reshape(-1, 1, 2), Hm).reshape(-1, 2)
         if corners.min() < 2 or corners[:, 0].max() > w - 2 or corners[:, 1].max() > h - 2:
@@ -378,7 +382,7 @@ def test_9b_guided_capture_replay(tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- 10. CLI and config
-@pytest.mark.parametrize("cmd", [[], ["capture"], ["calibrate"], ["inspect"], ["check"], ["record"], ["board"], ["sweep"]])
+@pytest.mark.parametrize("cmd", [[], ["capture"], ["calibrate"], ["inspect"], ["check"], ["compare"], ["record"], ["board"], ["sweep"]])
 def test_10_help_exits_zero(cmd, capsys):
     with pytest.raises(SystemExit) as e:
         cc.main(cmd + ["--help"])
@@ -943,12 +947,16 @@ def test_k3_check_command_on_new_photos(tmp_path, monkeypatch, capsys):
     # no --board: the board (and square size) come from the calibration file
     assert cc.main(["check", "new", "--camera-name", "syn"]) == 0
     out = capsys.readouterr().out
-    assert "Prediction" in out and "-> GOOD" in out and "Straightness" in out and "m away" in out
+    assert "Training (the calibration fit)" in out and "Verification (new photos)" in out and "m away" in out
+    assert re.search(r"Verification error\s+0\.\d\d px RMS \(0\.\d\d px mean\)\s+GOOD", out)
+    # 5 photos near the middle do not test the corners: the check says so instead of passing
+    assert re.search(r"Image covered\s+\d of 9 regions\s+POOR", out) and "Verdict: NOT VERIFIED" in out
+    assert "do not reach enough of the image" in out
     chk = next((tmp_path / "calib_out" / "syn" / "checks").iterdir())
     for f in ("check.png", "poses.png", "check_results.csv", "summary.txt"):
         assert (chk / f).is_file(), f
     rows = (chk / "check_results.csv").read_text().splitlines()
-    assert rows[0].startswith("photo,error_rms_px") and len(rows) == 6
+    assert rows[0].startswith("photo,error_rms_px,error_mean_px") and len(rows) == 6
     # photos at another resolution are refused with a clear message
     render_views(tmp_path / "big", 3, COLS, ROWS, size=(800, 600), seed=5)
     assert cc.main(["check", "big", "--camera-name", "syn"]) == 1
@@ -995,4 +1003,119 @@ def test_k5_guided_check_replay(tmp_path, monkeypatch, capsys):
     assert code == 0, out.err
     taken = sorted((tmp_path / "captures").iterdir())[0]
     photos = sorted(taken.glob("check_*.png"))
-    assert photos and "Prediction" in out.out and "check_01_" in out.out
+    assert photos and "Verification error" in out.out and "check_01_" in out.out
+
+
+
+def test_k6_check_verifies_a_good_calibration_and_pages_the_plots(tmp_path, capsys):
+    """Boards all over the image, calibrated and then checked on different photos: VERIFIED."""
+    render_views(tmp_path / "cal", 45, COLS, ROWS, seed=51, pos=(0.15, 0.85), dist=(0.5, 0.85))
+    render_views(tmp_path / "new", 16, COLS, ROWS, seed=52, pos=(0.15, 0.85), dist=(0.5, 0.85))
+    cfg, _ = cio.load_config(None, {"board.cols": COLS, "board.rows": ROWS, "board.square_size_m": 0.02,
+                                    "output_dir": str(tmp_path / "out"), "camera_name": "k6",
+                                    "advanced.bootstrap_resamples": 0})
+    o = cc.run_calibration(cfg, tmp_path / "cal", progress=False)
+    capsys.readouterr()
+    res = cc.run_check(cfg, tmp_path / "new", o.latest_path, progress=False)
+    assert res.verdict == "VERIFIED", res.summary
+    assert res.grades["coverage"] == "GOOD" and res.grades["pattern"] == "GOOD" and res.ratio < 1.5
+    assert res.mean < res.rms  # mean is MATLAB's number, a little below the RMS
+    assert (res.out_dir / "check.png").is_file() and (res.out_dir / "check_2.png").is_file()  # 7 photos a page
+    assert "Training (the calibration fit)" in res.summary and re.search(r"Training .*\d\.\d\d\s+\d\.\d\d\s+\d+", res.summary)
+
+
+def test_k7_error_pattern_is_found_in_one_region():
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=12, seed=53, noise=0.1)
+    calib = cio.CalibrationResult("t", W, H, "plumb_bob", K_TRUE, PB_D)
+    vs, _ = cc.analyze_check_views(calib, _dets(views), COLS, ROWS, None)
+    clean = {r["region"]: r for r in cc.error_regions(vs, W, H)}
+    assert all(r.get("bias_px", 0) < 0.1 for r in clean.values())
+    for v in vs:  # a model error confined to the right third of the image: corners pushed 1 px down
+        v.corners = v.corners + np.where(v.corners[:, :1] > 2 * W / 3, [0.0, 1.0], [0.0, 0.0])
+    bad = {r["region"]: r for r in cc.error_regions(vs, W, H)}
+    hit = [k for k, r in bad.items() if r["corners"] >= cc.PATTERN_MIN_CORNERS and r["bias_px"] > cc.PATTERN_OK_PX]
+    assert hit and all(k.endswith("right") for k in hit)
+
+
+def test_k8_two_rounds_of_check_photos():
+    calib = cio.CalibrationResult("t", W, H, "plumb_bob", K_TRUE, PB_D)
+    s = cc.CheckSession(COLS, ROWS, calib, Path("unused"), 4.0, mirror=False, rounds=2)
+    assert s.total == 14 and s.target[0] == "center" and len(s.this_round()) == 7
+    g = cc.make_object_points(COLS, ROWS, 1.0)[:, :2] * 30 + [500, 250]
+    s.taken.append("center")
+    s.taken_corners["center"] = [g]
+    assert s.target[0] == "top_left"  # round 1 goes on before any repeat
+    assert not s.is_new("center", g + 5) and s.is_new("center", g + 0.05 * W)  # a repeat must be a new spot
+    for name, _ in cc.CHECK_TARGETS[1:]:
+        s.taken.append(name)
+    assert [t[0] for t in s.this_round()] == [t[0] for t in cc.CHECK_TARGETS] and not s.done  # round 2
+    s.skip()
+    assert s.skipped == ["center"] and s.target[0] == "top_left"
+    with pytest.raises(SystemExit):
+        cc.build_parser().parse_args(["check", "--rounds", "x"])
+    assert cc.main(["check", "--rounds", "9", "--calibration", "nowhere.yaml"]) == 1
+
+
+def _saved_calib(path, K, D, sigma, model="plumb_bob", names=None):
+    names = names or ["fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3"]
+    meta = {"uncertainty": {"parameters": names, "sigma": list(sigma), "sigma_from": "bootstrap: 100 refits"},
+            "created": "2026-12-02T10:00:00-05:00"}
+    r = cio.CalibrationResult("cmp", W, H, model, np.asarray(K, float), np.asarray(D, float).reshape(1, -1),
+                              metadata=meta)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cio.save_calibration(r, path)
+    return path
+
+
+def test_c1_compare_two_calibrations(tmp_path):
+    cfg, _ = cio.load_config(None, {"output_dir": str(tmp_path / "out"), "camera_name": "cmp"})
+    sig = [1.0, 1.0, 1.5, 1.5, 0.002, 0.005, 0.0003, 0.0003, 0.005]
+    a = _saved_calib(tmp_path / "a" / "calibration.yaml", K_TRUE, PB_D, sig)
+    K2 = K_TRUE.copy()
+    K2[0, 0] += 0.3  # well within the uncertainty, and a fraction of a pixel even in the corners
+    b = _saved_calib(tmp_path / "b" / "calibration.yaml", K2, PB_D, sig)
+    res = cc.run_compare(cfg, a, tmp_path / "b")  # a folder works too
+    assert res.verdict == "REPEATABLE" and res.grades == {"params": "GOOD", "angles": "GOOD"}, res.summary
+    assert abs(res.rows[0]["z"] - 0.3 / math.sqrt(2)) < 1e-6 and (res.out_dir / "compare.csv").is_file()
+    # 1.2 px in fx is still within its sigma, but it moves the corners by about 0.9 px: the angle test says so
+    K2b = K_TRUE.copy()
+    K2b[0, 0] += 1.2
+    r2 = cc.run_compare(cfg, a, _saved_calib(tmp_path / "b2" / "calibration.yaml", K2b, PB_D, sig))
+    assert r2.grades == {"params": "GOOD", "angles": "OK"} and r2.verdict == "REPEATABLE, with notes"
+    # fx off by 8 combined sigmas: the parameter test fails
+    K3 = K_TRUE.copy()
+    K3[0, 0] += 8 * math.sqrt(2)
+    c = _saved_calib(tmp_path / "c" / "calibration.yaml", K3, PB_D, sig)
+    assert cc.run_compare(cfg, a, c).grades["params"] == "POOR"
+    # a principal point shift is mostly a rotation (what is left comes from moving the distortion's center)
+    K4 = K_TRUE.copy()
+    K4[0, 2] += 3.0
+    d = _saved_calib(tmp_path / "d" / "calibration.yaml", K4, PB_D, sig)
+    r4 = cc.run_compare(cfg, a, d)
+    assert r4.rotation_deg > 0.15 and r4.angle_deg < 0.4 * r4.frame_deg
+    # different distortion: pixels near the edges point elsewhere
+    D5 = PB_D.copy()
+    D5[0, 0] += 0.03
+    e = _saved_calib(tmp_path / "e" / "calibration.yaml", K_TRUE, D5, sig)
+    r5 = cc.run_compare(cfg, a, e)
+    assert r5.grades["angles"] == "POOR" and "Verdict: NOT REPEATABLE" in r5.summary
+
+
+def test_c2_compare_finds_the_two_latest_runs(tmp_path, capsys):
+    cfg, _ = cio.load_config(None, {"output_dir": str(tmp_path / "out"), "camera_name": "cmp"})
+    with pytest.raises(cio.InputError):
+        cc.latest_runs(cfg)
+    sig = [1.0, 1.0, 1.5, 1.5, 0.002, 0.005, 0.0003, 0.0003, 0.005]
+    cam = tmp_path / "out" / "cmp"
+    for stamp in ("20261201_090000", "20261202_090000", "20261203_090000"):
+        _saved_calib(cam / stamp / "calibration.yaml", K_TRUE, PB_D, sig)
+    assert [p.name for p in cc.latest_runs(cfg)] == ["20261202_090000", "20261203_090000"]
+    assert cc.main(["compare", "--output-dir", str(tmp_path / "out"), "--camera-name", "cmp"]) == 0
+    out = capsys.readouterr().out
+    assert "20261202_090000" in out and "20261203_090000" in out and "Verdict: REPEATABLE" in out
+    assert cc.main(["compare", "only_one.yaml", "--output-dir", str(tmp_path / "out")]) == 1
+    # different lens models: only the angles are compared
+    _saved_calib(tmp_path / "f" / "calibration.yaml", K_TRUE, EQ_D, [1.0] * 8, model="equidistant",
+                 names=["fx", "fy", "cx", "cy", "k1", "k2", "k3", "k4"])
+    r = cc.run_compare(cfg, cam / "20261203_090000", tmp_path / "f")
+    assert "params" not in r.grades and "only the angles are compared" in r.summary

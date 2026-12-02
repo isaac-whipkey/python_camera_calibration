@@ -16,7 +16,7 @@ pip install -r requirements.txt          # once (use a virtualenv if you like)
 python camcal.py board                   # optional: print board_10x7_*.pdf at 100% and tape it to a clipboard
 python camcal.py capture --board 10x7    # follow the on-screen hints; it calibrates when done
 python camcal.py inspect                 # look at the result any time
-python camcal.py check                   # test it on 7 new photos (guided); see section 4
+python camcal.py check --rounds 2        # verify it on 14 new photos (guided); see section 4
 ```
 
 `--board` is the number of **inner corners** across x down: squares across minus 1, squares down minus 1.
@@ -155,34 +155,64 @@ before and after undistortion.
 ## 4. Checking a calibration on new photos
 
 The grade in the summary already comes from views the fit never saw. `check` goes one step further: new
-photos, taken after calibrating, and pictures of what K and D actually do.
+photos, taken in a separate session, with K and D held fixed. Only each photo's board position is solved.
 
 ```bash
-python camcal.py check                         # guided: opens the camera, asks for 7 photos, then checks
-python camcal.py check new_photos/             # or check photos you already took
+python camcal.py check --rounds 2              # guided: 14 photos (center, corners, tilted, close, twice)
+python camcal.py check new_photos/             # or check photos you already took (SpinView, phone)
 python camcal.py check new_photos/ --calibration calib_out/blackfly/latest.yaml
 ```
 
-Guided mode asks for the board in the center, in each corner, tilted, and close enough to fill the screen.
-It takes each photo by itself once the board is in the blue box, sharp and still, in any order. Press S to
-skip one, SPACE to take it now, Q to finish early. For a machine-vision camera, take a few photos in
-SpinView and pass the folder. The board size and square size come from the calibration file.
+Guided mode takes each photo by itself once the board is in the blue box, sharp and still, in any order
+within a round. In round 2 each spot must differ a little from round 1. Press S to skip one, SPACE to take
+it now, Q to finish early. The board size and square size come from the calibration file.
 
-It saves `check.png`, `poses.png` and `check_results.csv` in `calib_out/<camera_name>/checks/<time>/`:
+The summary puts the training and verification errors side by side, then grades six tests:
 
-| Picture | What it shows | Good result |
+| Test | Pass if (GOOD) | OK |
 | --- | --- | --- |
-| `check.png`, left | Detected corners and the corners K and D predict (orange arrows = error, magnified) | About 0.5 px or less, no pattern in the arrows |
-| `check.png`, middle | The same prediction with distortion turned off (D = 0) | Misses by pixels to tens of pixels toward the edges: that is what D corrects |
-| `check.png`, right | The photo undistorted with K and D, with straight lines through each row and column | Rows within about 1 px of straight |
-| `poses.png` | The camera and each board in 3-D, from above and from the side (like MATLAB's `showExtrinsics`) | Boards in front of the camera at the distances you held them |
+| Verification error | under 0.5 px RMS | up to 1 px |
+| Verification / training | 1.5 or less | up to 2 |
+| Straightness after undistortion | under 1 px | up to 2 px |
+| Error pattern | no image region with a consistent (same-direction) error over 0.3 px | up to 0.6 px |
+| Image covered | all 9 regions of a 3 x 3 grid | 7 regions |
+| Board positions | all in front of the camera | |
 
-The summary grades the prediction error (GOOD < 0.5 px, OK up to 1 px, POOR above) and the straightness
-(GOOD < 1 px, OK up to 2 px). Arrows that all point the same way in one part of the image mean the lens
-model is wrong there, not just noisy. The close photo tests straightness hardest: a small board is nearly
-straight even through a strongly distorting lens.
+The verdict is VERIFIED (all GOOD), VERIFIED with notes (some OK), or NOT VERIFIED (any POOR), with what to
+do about each failing test. Both the RMS and the mean error are shown; MATLAB reports the mean as its
+"mean reprojection error".
 
-Every calibration run also writes a `poses.png` of the views it used.
+It saves `check.png` (7 photos per page; more pages as `check_2.png`...), `poses.png`,
+`check_results.csv` and `summary.txt` in `calib_out/<camera_name>/checks/<time>/`:
+
+| Picture | What it shows |
+| --- | --- |
+| `check.png`, left | Detected corners and the corners K and D predict (orange arrows = error, magnified) |
+| `check.png`, middle | The same prediction with distortion turned off (D = 0): the misses toward the edges are what D corrects |
+| `check.png`, right | The photo undistorted with K and D, with straight lines through each row and column |
+| `poses.png` | The camera and each board in 3-D, from above and from the side (like MATLAB's `showExtrinsics`) |
+
+Arrows that all point the same way in one part of the image mean the lens model is wrong there, not just
+noisy. The close photo tests straightness hardest: a small board is nearly straight even through a strongly
+distorting lens. Every calibration run also writes a `poses.png` of the views it used.
+
+### Repeatability: do two calibrations agree?
+
+Calibrate the same camera twice, in two separate sessions, then compare:
+
+```bash
+python camcal.py compare --camera-name blackfly              # the two latest runs
+python camcal.py compare RUN_FOLDER_A RUN_FOLDER_B           # or any two calibrations
+```
+
+| Test | Pass if (GOOD) | OK |
+| --- | --- | --- |
+| Parameters | every parameter within 2 combined sigmas (sqrt(sigma_A^2 + sigma_B^2)) | within 3 |
+| Angles | the two point every pixel within 0.5 px of each other, after removing one common rotation | up to 1 px |
+
+The common rotation is removed because a boresight calibration absorbs it (a shifted principal point
+mostly tilts every ray together). The summary still reports the difference in the camera frame. Large
+disagreement in one corner usually means a calibration had few views there.
 
 ## 5. Using the result
 
@@ -398,7 +428,8 @@ The first eight keys are the standard ROS `camera_info` file, so `camera_info_ma
 | `cv2.imshow` errors | You have `opencv-python-headless`. Run `pip uninstall opencv-python-headless opencv-python` and then `pip install opencv-python`. |
 | "Install scipy ... calibration.mat" | `pip install scipy`. Everything else works without it. |
 | Calibration takes long after "Estimating uncertainty" | The bootstrap refits 100 times. Use `--no-bootstrap` for a quick look. |
-| `check` grades POOR | Same camera settings as when you calibrated (resolution, zoom, focus)? If so, calibrate again with more views near the edges and corners, and check that the board is flat. |
+| `check` says NOT VERIFIED | Read the reasons under the verdict. Same camera settings as when you calibrated (resolution, zoom, focus)? Then calibrate again with more views near the edges and corners, and check that the board is flat. |
+| `compare` says NOT REPEATABLE | Compare both runs' coverage maps (report.png); the corner where they disagree usually had few views. |
 | Want to check the tests | `python -m pytest -q` (about 4 minutes), or `python -m pytest -q -m "not slow"` (about a minute). |
 
 **Advanced: how many frames are enough?** `python camcal.py sweep <video> --board 10x7` fits with 5, 10,

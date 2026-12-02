@@ -2256,7 +2256,14 @@ def run_inspect(cfg: Dict[str, Any], path: Optional[str], image: Optional[str], 
 
 # --------------------------------------------------------------------------- CLI
 # --------------------------------------------------------------------------- check (validate on new photos)
-CHECK_VIEWS = 8  # most photos in one check
+CHECK_VIEWS = 30  # most photos in one check
+CHECK_PAGE_ROWS = 7  # photos per page of check.png
+CHECK_MAX_ROUNDS = 5
+RATIO_GOOD, RATIO_OK = 1.5, 2.0  # verification RMS / training RMS
+PATTERN_MIN_CORNERS = 15  # corners a region needs before its errors are judged
+PATTERN_OK_PX, PATTERN_POOR_PX = 0.3, 0.6  # consistent (same-direction) error in one region
+REGION_NAMES = (("top-left", "top", "top-right"), ("left", "center", "right"),
+                ("bottom-left", "bottom", "bottom-right"))
 STRAIGHT_GOOD_PX, STRAIGHT_OK_PX = 1.0, 2.0
 CHECK_PLOT_WIDTH = 1600  # photos are shrunk to this width in check.png
 CHECK_MIN_VIEWS = 1
@@ -2318,6 +2325,10 @@ class CheckView:
         return float(np.sqrt(np.mean(self.err ** 2)))
 
     @property
+    def mean(self) -> float:
+        return float(np.mean(self.err))
+
+    @property
     def distortion_shift(self) -> float:
         """How far the lens distortion moves these corners (px): prediction with D vs without."""
         d = self.pred - self.pinhole
@@ -2327,13 +2338,60 @@ class CheckView:
 @dataclasses.dataclass
 class CheckOutcome:
     views: List[CheckView]
-    rms: float
-    rms_grade: str
+    rms: float  # verification, pooled over every corner
+    mean: float
+    ratio: Optional[float]  # verification RMS / training RMS
+    grades: Dict[str, str]  # test -> GOOD / OK / POOR
+    verdict: str  # VERIFIED / VERIFIED, with notes / NOT VERIFIED
     straight_after: float
     straight_before: float
-    straight_grade: str
     out_dir: Path
     summary: str
+
+
+def error_regions(views: Sequence[CheckView], W: int, H: int) -> List[Dict[str, Any]]:
+    """Errors pooled over all photos in a 3x3 grid of the image: corners, RMS, and the average error vector.
+
+    Random errors average out; an average error that stays large means the model is off in that region.
+    """
+    pts = np.concatenate([v.corners for v in views])
+    d = np.concatenate([v.corners - v.pred for v in views])
+    ci = np.clip((pts[:, 0] * 3 // W).astype(int), 0, 2)
+    ri = np.clip((pts[:, 1] * 3 // H).astype(int), 0, 2)
+    out = []
+    for r in range(3):
+        for c in range(3):
+            m = (ri == r) & (ci == c)
+            reg: Dict[str, Any] = {"region": REGION_NAMES[r][c], "corners": int(m.sum())}
+            if m.any():
+                mv = d[m].mean(axis=0)
+                reg.update(bias_px=float(np.hypot(mv[0], mv[1])), rms_px=float(np.sqrt(np.mean(np.sum(d[m] ** 2, axis=1)))))
+            out.append(reg)
+    return out
+
+
+def _training_stats(calib: CalibrationResult) -> Dict[str, Dict[str, Any]]:
+    """Training (final fit) and held-out error from the calibration file, mean included when saved."""
+    unc = calib.metadata.get("uncertainty") if isinstance(calib.metadata.get("uncertainty"), dict) else {}
+    rep_ = unc.get("reprojection_px") if isinstance(unc.get("reprojection_px"), dict) else {}
+    fit = rep_.get("final_fit") if isinstance(rep_.get("final_fit"), dict) else {}
+    held = rep_.get("held_out") if isinstance(rep_.get("held_out"), dict) else {}
+    return {
+        "fit": {"rms": fit.get("rms", calib.reprojection_error_rms), "mean": fit.get("mean"),
+                "views": fit.get("views", calib.images_used)},
+        "held": {"rms": held.get("rms", calib.validation_rms), "mean": held.get("mean"), "views": held.get("views")},
+    }
+
+
+def _calib_file(p: os.PathLike) -> Path:
+    """A calibration YAML, or a run folder holding calibration.yaml (or a camera folder holding latest.yaml)."""
+    p = Path(p)
+    if p.is_dir():
+        for name in ("calibration.yaml", "latest.yaml"):
+            if (p / name).is_file():
+                return p / name
+        raise InputError(f"No calibration.yaml or latest.yaml in {p}.")
+    return p
 
 
 def _magnify_for(views: Sequence[CheckView], width: int) -> int:
@@ -2391,11 +2449,12 @@ def analyze_check_views(calib: CalibrationResult, dets: Sequence[Detection], col
     return views, notes
 
 
-def save_check_png(path: Path, views: Sequence[CheckView], calib: CalibrationResult, cols: int, rows: int) -> None:
+def save_check_png(path: Path, views: Sequence[CheckView], calib: CalibrationResult, cols: int, rows: int,
+                   mag: Optional[int] = None, first: int = 1, total: Optional[int] = None) -> None:
     plt = _pyplot()
     W, H = calib.image_size
     n = len(views)
-    mag = _magnify_for(views, W)
+    mag = mag or _magnify_for(views, W)
     fig_w = 18.0
     row_h = fig_w / 3.0 * H / W + 0.75
     fig, axes = plt.subplots(n, 3, figsize=(fig_w, row_h * n), squeeze=False)
@@ -2412,7 +2471,7 @@ def save_check_png(path: Path, views: Sequence[CheckView], calib: CalibrationRes
         ax.quiver(p[:, 0], p[:, 1], dd[:, 0], dd[:, 1], angles="xy", scale_units="xy", scale=1, color=C_ORANGE,
                   width=0.0035, headwidth=4, zorder=4)
         ax.scatter(c[:, 0], c[:, 1], **dot)
-        ax.set_title(f"{v.frame_id}: K and D predict the corners to {v.rms:.2f} px RMS, max {float(v.err.max()):.2f} px\n"
+        ax.set_title(f"{first + i}. {v.frame_id}: K and D predict the corners to {v.rms:.2f} px RMS, max {float(v.err.max()):.2f} px\n"
                      f"(orange arrows = error, magnified x{mag})", fontsize=9, color=C_TEXT)
         # 2. what the distortion does: the same prediction with D = 0
         ax = axes[i, 1]
@@ -2446,7 +2505,9 @@ def save_check_png(path: Path, views: Sequence[CheckView], calib: CalibrationRes
             ax.set_xlim(0, W * s)
             ax.set_ylim(H * s, 0)
             ax.axis("off")
-    fig.suptitle(f"{calib.camera_name}: what K and D do on {n} new photo(s)", fontsize=13, color=C_TEXT)
+    total = total or n
+    part = f" (photos {first}-{first + n - 1} of {total})" if total > n else ""
+    fig.suptitle(f"{calib.camera_name}: what K and D do on {total} new photo(s){part}", fontsize=13, color=C_TEXT)
     fig.tight_layout(rect=(0, 0, 1, 1 - 0.35 / (row_h * n)))
     fig.savefig(path, dpi=80)
     plt.close(fig)
@@ -2552,7 +2613,7 @@ def run_check(cfg: Dict[str, Any], source_path: os.PathLike, calibration: Option
               progress: bool = True, make_plots: bool = True) -> CheckOutcome:
     """Test a calibration on photos it has never seen: predicted vs detected corners, and straightness."""
     a = cfg["advanced"]
-    calib_path = Path(calibration) if calibration else find_latest_calibration(cfg)
+    calib_path = _calib_file(calibration) if calibration else find_latest_calibration(cfg)
     calib = cio.load_calibration(calib_path)
     cols, rows, square = board or _check_board(cfg, calib, False, False)
     src_path = Path(source_path)
@@ -2587,82 +2648,160 @@ def run_check(cfg: Dict[str, Any], source_path: os.PathLike, calibration: Option
     if not views:
         raise CalibrationFailed("No photo could be checked: the board's position could not be solved in any of them.")
 
+    W, H = calib.image_size
     err = np.concatenate([v.err for v in views])
     rms = float(np.sqrt(np.mean(err ** 2)))
-    rms_grade = _grade(rms, RMS_GOOD, RMS_OK, False)
+    mean = float(np.mean(err))
     s_after = max(v.straight_after for v in views)
     s_before = max(v.straight_before for v in views)
-    s_grade = _grade(s_after, STRAIGHT_GOOD_PX, STRAIGHT_OK_PX, False)
     units = "m" if square else "board squares"
     behind = [v.frame_id for v in views if v.tvec[2] <= 0]
+    train = _training_stats(calib)
+    t_rms = train["fit"]["rms"]
+    ratio = rms / t_rms if t_rms else None
+    regions = error_regions(views, W, H)
+    tested = [r for r in regions if r["corners"] >= PATTERN_MIN_CORNERS]
+    consistent = [r for r in tested if r["bias_px"] > PATTERN_OK_PX and r["bias_px"] > 0.5 * r["rms_px"]]
+    worst = max(consistent, key=lambda r: r["bias_px"]) if consistent else None
+    missing = [r["region"] for r in regions if r["corners"] < PATTERN_MIN_CORNERS]
+
+    # ---------------- the result table: test, result, grade, pass rule
+    grades: Dict[str, str] = {}
+    table: List[Tuple[str, str, str, str]] = []
+
+    def add(key: str, test: str, result: str, grade: str, rule: str) -> None:
+        grades[key] = grade
+        table.append((test, result, grade, rule))
+
+    add("error", "Verification error", f"{rms:.2f} px RMS ({mean:.2f} px mean)",
+        _grade(rms, RMS_GOOD, RMS_OK, False), f"under {RMS_GOOD:g} px RMS (OK up to {RMS_OK:g})")
+    if ratio is not None:
+        add("ratio", "Verification / training", f"{ratio:.2f} ({rms:.2f} / {t_rms:.2f} px RMS)",
+            _grade(ratio, RATIO_GOOD, RATIO_OK, False), f"{RATIO_GOOD:g} or less (OK up to {RATIO_OK:g})")
+    add("straight", "Straightness", f"{s_after:.2f} px after undistortion ({s_before:.2f} px in the photos)",
+        _grade(s_after, STRAIGHT_GOOD_PX, STRAIGHT_OK_PX, False),
+        f"under {STRAIGHT_GOOD_PX:g} px (OK up to {STRAIGHT_OK_PX:g})")
+    if worst is None:
+        add("pattern", "Error pattern", "no consistent error in any region", "GOOD",
+            f"no region over {PATTERN_OK_PX:g} px")
+    else:
+        add("pattern", "Error pattern", f"{worst['bias_px']:.2f} px, same direction, in the {worst['region']}",
+            "OK" if worst["bias_px"] <= PATTERN_POOR_PX else "POOR", f"no region over {PATTERN_OK_PX:g} px")
+    n_cov = 9 - len(missing)
+    add("coverage", "Image covered", f"{n_cov} of 9 regions",
+        "GOOD" if n_cov == 9 else ("OK" if n_cov >= 7 else "POOR"), "all 9 regions (OK: 7)")
+    if behind:
+        add("poses", "Board positions", f"BEHIND the camera in {', '.join(behind)}", "POOR",
+            "in front, at the distances you held them")
+    else:
+        dmin, dmax = min(v.distance for v in views), max(v.distance for v in views)
+        add("poses", "Board positions", f"all in front, {dmin:.2f}-{dmax:.2f} {units} away", "GOOD",
+            "in front, at the distances you held them")
+
+    fixes = {
+        "error": "K and D do not predict new photos to within a pixel.",
+        "ratio": "New photos are much worse than the training photos: a camera setting may have changed "
+                 "(focus, zoom, resolution), or the model does not generalize.",
+        "straight": "Rows stay bent after undistortion: D does not match the lens, or the board is not flat.",
+        "pattern": (f"Errors point the same way in the {worst['region']}: the lens model is off there. Calibrate "
+                    f"again with more views in that part of the image." if worst else ""),
+        "coverage": ("These photos do not reach enough of the image to verify it. Add photos with the board in: "
+                     if grades.get("coverage") == "POOR" else "For a complete check, add a photo with the board in: ")
+                    + ", ".join(missing) + ".",
+        "poses": "A board was solved behind the camera: wrong --board or --square, or the wrong calibration file.",
+    }
+    poor = [k for k, g in grades.items() if g == "POOR"]
+    oks = [k for k, g in grades.items() if g == "OK"]
+    if poor:
+        verdict = "NOT VERIFIED"
+    elif oks:
+        verdict = "VERIFIED, with notes"
+    else:
+        verdict = "VERIFIED"
 
     out_dir = Path(cfg["output_dir"]) / calib.camera_name / "checks" / cio.run_stamp()
     out_dir.mkdir(parents=True, exist_ok=True)
     files: List[str] = []
     with open(out_dir / "check_results.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["photo", "error_rms_px", "error_max_px", "distortion_shift_max_px", "straight_before_px",
-                    "straight_after_px", f"distance_{'m' if square else 'squares'}", "tilt_deg"])
+        w.writerow(["photo", "error_rms_px", "error_mean_px", "error_max_px", "distortion_shift_max_px",
+                    "straight_before_px", "straight_after_px", f"distance_{'m' if square else 'squares'}", "tilt_deg"])
         for v in views:
-            w.writerow([v.frame_id, f"{v.rms:.4f}", f"{float(v.err.max()):.4f}", f"{v.distortion_shift:.3f}",
-                        f"{v.straight_before:.4f}", f"{v.straight_after:.4f}", f"{v.distance:.4f}", f"{v.tilt:.2f}"])
+            w.writerow([v.frame_id, f"{v.rms:.4f}", f"{v.mean:.4f}", f"{float(v.err.max()):.4f}",
+                        f"{v.distortion_shift:.3f}", f"{v.straight_before:.4f}", f"{v.straight_after:.4f}",
+                        f"{v.distance:.4f}", f"{v.tilt:.2f}"])
     files.append("check_results.csv")
     if make_plots:
-        for name, fn in (
-            ("check.png", lambda p: save_check_png(p, views, calib, cols, rows)),
-            ("poses.png", lambda p: save_poses_png(p, Dataset(sharp, cols, rows, square, size).obj, cols,
-                                                    [v.rvec for v in views], [v.tvec for v in views], calib.K,
-                                                    calib.image_size, units, "Check photos",
-                                                    labels=[str(k + 1) for k in range(len(views))])),
-        ):
+        mag = _magnify_for(views, W)
+        pages = [views[k:k + CHECK_PAGE_ROWS] for k in range(0, len(views), CHECK_PAGE_ROWS)]
+        for k, page in enumerate(pages):
+            name = "check.png" if k == 0 else f"check_{k + 1}.png"
             try:
-                fn(out_dir / name)
+                save_check_png(out_dir / name, page, calib, cols, rows, mag=mag, first=k * CHECK_PAGE_ROWS + 1,
+                               total=len(views))
                 files.append(name)
             except Exception as e:  # pictures are a nice-to-have; the numbers are already saved
                 _err(f"Note: could not draw {name} ({type(e).__name__}: {e}).")
+        try:
+            save_poses_png(out_dir / "poses.png", Dataset(sharp, cols, rows, square, size).obj, cols,
+                           [v.rvec for v in views], [v.tvec for v in views], calib.K, calib.image_size, units,
+                           "Check photos", labels=[str(k + 1) for k in range(len(views))])
+            files.append("poses.png")
+        except Exception as e:
+            _err(f"Note: could not draw poses.png ({type(e).__name__}: {e}).")
 
     name_w = max(18, max(len(v.frame_id) for v in views) + 2)
     lines = [
-        f"Check         {calib_path} on {len(views)} new photo(s) from {_source_label(src_path)}",
+        f"Check         {calib_path}",
+        f"New photos    {len(views)} from {_source_label(src_path)}",
         "",
-        f"{'#':>2}  {'Photo':<{name_w}}{'Error RMS':>10}{'max':>8}{'D moves corners':>18}{'Rows bowed -> after':>24}",
+        f"{'#':>2}  {'Photo':<{name_w}}{'RMS':>6}{'mean':>7}{'max':>7}{'D moves corners':>18}{'Rows bowed -> after':>23}",
     ]
     for k, v in enumerate(views):
-        lines.append(f"{k + 1:>2}  {v.frame_id:<{name_w}}{v.rms:>7.2f} px{float(v.err.max()):>8.2f}"
+        lines.append(f"{k + 1:>2}  {v.frame_id:<{name_w}}{v.rms:>6.2f}{v.mean:>7.2f}{float(v.err.max()):>7.2f}"
                      f"{'up to ' + format(v.distortion_shift, '.1f') + ' px':>18}"
-                     f"{format(v.straight_before, '.2f') + ' -> ' + format(v.straight_after, '.2f') + ' px':>24}")
-    lines.append("")
-    ref = f"   (calibration's own held-out check: {calib.validation_rms:.2f} px)" if calib.validation_rms is not None else ""
-    lines.append(f"Prediction    {rms:.2f} px RMS over {len(views)} photo(s) -> {rms_grade}{ref}")
-    lines.append(f"Straightness  rows and columns within {s_after:.2f} px of straight after undistortion "
-                 f"(up to {s_before:.2f} px bowed in the photos) -> {s_grade}")
-    dmin, dmax = min(v.distance for v in views), max(v.distance for v in views)
-    if behind:
-        lines.append(f"Poses         ! board solved BEHIND the camera in {', '.join(behind)}: the calibration or --board is wrong")
-    else:
-        lines.append(f"Poses         every board in front of the camera, {dmin:.2f}-{dmax:.2f} {units} away"
-                     + ("" if square else " (add --square to get meters)"))
+                     f"{format(v.straight_before, '.2f') + ' -> ' + format(v.straight_after, '.2f') + ' px':>23}")
+    fmt = lambda x: "-" if x is None else f"{x:.2f}"  # noqa: E731
+    fmt_n = lambda x: "-" if x is None else f"{x}"  # noqa: E731
+    lines += [
+        "",
+        f"{'Reprojection error (px)':<34}{'RMS':>6}{'mean':>7}{'photos':>8}",
+        f"{'  Training (the calibration fit)':<34}{fmt(train['fit']['rms']):>6}{fmt(train['fit']['mean']):>7}"
+        f"{fmt_n(train['fit']['views']):>8}",
+        f"{'  Held out during calibration':<34}{fmt(train['held']['rms']):>6}{fmt(train['held']['mean']):>7}"
+        f"{fmt_n(train['held']['views']):>8}",
+        f"{'  Verification (new photos)':<34}{rms:>6.2f}{mean:>7.2f}{len(views):>8}",
+        "  (MATLAB reports the mean column as its \"mean reprojection error\".)",
+        "",
+    ]
+    w1 = max(len(t[0]) for t in table) + 2
+    w2 = max(len(t[1]) for t in table) + 2
+    lines.append(f"{'Test':<{w1}}{'Result':<{w2}}{'Grade':<7}Pass if")
+    for test, result, grade, rule in table:
+        lines.append(f"{test:<{w1}}{result:<{w2}}{grade:<7}{rule}")
     for n_ in notes:
         lines.append(f"Note: {n_}")
     lines.append("")
-    if rms_grade == "POOR" or s_grade == "POOR" or behind:
-        lines.append("Verdict: the calibration does NOT describe this camera well. Check that the camera settings "
-                     "(resolution, zoom, focus) are the same as when you calibrated; if they are, calibrate again.")
-    elif rms_grade == "OK" or s_grade == "OK":
-        lines.append("Verdict: usable. K and D predict new photos to within about a pixel.")
-    else:
-        lines.append("Verdict: the calibration holds up on new photos.")
+    lines.append(f"Verdict: {verdict}")
+    for k in poor + oks:
+        if fixes.get(k):
+            lines.append(f"  - {fixes[k]}")
+    if poor == ["coverage"]:
+        lines.append("Next: take more photos (python camcal.py check) and run the check again.")
+    elif poor:
+        lines.append("Next: fix the cause above, then calibrate again (capture or calibrate) and check again.")
     lines.append(f"Saved {out_dir}: {', '.join(files)}")
     summary = "\n".join(lines) + "\n"
     (out_dir / "summary.txt").write_text(summary, encoding="utf-8")
-    return CheckOutcome(views, rms, rms_grade, s_after, s_before, s_grade, out_dir, summary)
+    return CheckOutcome(views, rms, mean, ratio, grades, verdict, s_after, s_before, out_dir, summary)
 
 
 class CheckSession:
     """Guides the user through a few check photos (center, corners, tilted, close). No window code."""
 
     def __init__(self, cols: int, rows: int, calib: CalibrationResult, out_dir: Path,
-                 max_edge_width: Optional[float], mirror: bool = True):
+                 max_edge_width: Optional[float], mirror: bool = True, rounds: int = 1):
+        self.rounds = max(1, int(rounds))
         self.cols, self.rows = cols, rows
         self.calib = calib
         self.W, self.H = calib.image_size
@@ -2670,6 +2809,7 @@ class CheckSession:
         self.max_edge = max_edge_width
         self.mirror = mirror
         self.taken: List[str] = []  # target names with a saved photo
+        self.taken_corners: Dict[str, List[np.ndarray]] = {}
         self.saved: List[str] = []  # file names
         self.skipped: List[str] = []
         self.prev: Optional[np.ndarray] = None
@@ -2678,8 +2818,32 @@ class CheckSession:
         self.obj = make_object_points(cols, rows, 1.0)
         self.center = np.array([(cols - 1) / 2.0, (rows - 1) / 2.0, 0.0])
 
+    def _used(self, name: str) -> int:
+        return self.taken.count(name) + self.skipped.count(name)
+
     def remaining(self) -> List[Tuple[str, str]]:
-        return [t for t in CHECK_TARGETS if t[0] not in self.taken and t[0] not in self.skipped]
+        return [t for t in CHECK_TARGETS if self._used(t[0]) < self.rounds]
+
+    def this_round(self) -> List[Tuple[str, str]]:
+        """Photos still needed in the current round (round 2 starts once round 1 is done)."""
+        rem = self.remaining()
+        if not rem:
+            return []
+        r = min(self._used(t[0]) for t in rem)
+        return [t for t in rem if self._used(t[0]) == r]
+
+    def is_new(self, name: str, corners: np.ndarray) -> bool:
+        """A second photo of the same spot must differ from the first (board moved 4% of the width or more)."""
+        for prev in self.taken_corners.get(name, []):
+            d = min(float(np.mean(np.linalg.norm(corners - prev, axis=1))),
+                    float(np.mean(np.linalg.norm(corners[::-1] - prev, axis=1))))
+            if d < 0.04 * self.W:
+                return False
+        return True
+
+    @property
+    def total(self) -> int:
+        return len(CHECK_TARGETS) * self.rounds
 
     @property
     def done(self) -> bool:
@@ -2687,9 +2851,9 @@ class CheckSession:
 
     @property
     def target(self) -> Tuple[str, str]:
-        """The photo the window asks for next (any remaining one is accepted)."""
-        rem = self.remaining()
-        return rem[0] if rem else CHECK_TARGETS[-1]
+        """The photo the window asks for next (any other one still needed in this round is accepted)."""
+        rnd = self.this_round()
+        return rnd[0] if rnd else CHECK_TARGETS[-1]
 
     def tilt(self, corners: np.ndarray) -> float:
         xy = cio.undistort_normalized(corners, self.calib)
@@ -2758,11 +2922,13 @@ class CheckSession:
         tilt = self.tilt(corners)
         want = self.target[0]
         ok, hint = self.target_reached(want, corners, tilt)
-        if not ok:  # any other photo still needed counts too, in any order
-            for name, _txt in self.remaining():
-                if name != want and self.target_reached(name, corners, tilt)[0]:
+        if not ok:  # any other photo still needed in this round counts too, in any order
+            for name, _txt in self.this_round():
+                if name != want and self.target_reached(name, corners, tilt)[0] and self.is_new(name, corners):
                     want, ok = name, True
                     break
+        if ok and not self.is_new(want, corners):
+            ok, hint = False, "This spot already has a photo: move or turn the board a little"
         sharp = self.max_edge is None or edge is None or edge <= self.max_edge
         still = motion is not None and motion <= self.still_px
         if not force:
@@ -2784,6 +2950,7 @@ class CheckSession:
             raise InputError(f"Could not write {self.out_dir / name}. Check the folder is writable.")
         self.saved.append(name)
         self.taken.append(want)
+        self.taken_corners.setdefault(want, []).append(np.asarray(corners, dtype=np.float64).copy())
         self.last_save_t = t
         state.update(saved=True, status=f"Saved photo {len(self.saved)} ({want.replace('_', ' ')})")
         return state
@@ -2817,13 +2984,15 @@ class CheckSession:
         y = 30
         nxt = None if self.done else self.target[0]
         for name, _txt in CHECK_TARGETS:
-            mark = ("[x]" if name in self.taken else "[-]" if name in self.skipped
-                    else "[>]" if name == nxt else "[ ]")
-            _put_text(img, f"{mark} {name.replace('_', ' ')}", (12, y), BGR_GREEN if mark == "[x]" else BGR_WHITE, 0.55)
+            got = self.taken.count(name)
+            full = self._used(name) >= self.rounds
+            mark = ("[x]" if full and got else "[-]" if full else "[>]" if name == nxt else "[ ]")
+            count = f" {got}/{self.rounds}" if self.rounds > 1 else ""
+            _put_text(img, f"{mark} {name.replace('_', ' ')}{count}", (12, y), BGR_GREEN if mark == "[x]" else BGR_WHITE, 0.55)
             y += 24
         _put_text(img, state.get("status", ""), (12, y + 8), BGR_YELLOW)
         if not self.done:
-            _put_text(img, f"Photo {len(self.saved) + 1} of {len(CHECK_TARGETS) - len(self.skipped)}: {self.target[1]}",
+            _put_text(img, f"Photo {len(self.saved) + 1} of {self.total - len(self.skipped)}: {self.target[1]}",
                       (12, img.shape[0] - 44), BGR_WHITE)
         _put_text(img, "SPACE save now   S skip this one   Q finish and check   ESC cancel", (12, img.shape[0] - 14),
                   (200, 200, 200), 0.5)
@@ -2832,7 +3001,7 @@ class CheckSession:
 
 def run_check_capture(cfg: Dict[str, Any], calib: CalibrationResult, cols: int, rows: int, device: Any,
                       show_window: bool = True, mirror: bool = True, size: Optional[Tuple[int, int]] = None,
-                      limit_frames: Optional[int] = None) -> Optional[Path]:
+                      limit_frames: Optional[int] = None, rounds: int = 1) -> Optional[Path]:
     """Guided photos for `check`. Returns the folder, or None if cancelled or nothing was saved."""
     a = cfg["advanced"]
     if show_window:
@@ -2845,9 +3014,10 @@ def run_check_capture(cfg: Dict[str, Any], calib: CalibrationResult, cols: int, 
         raise ImageSizeError(f"The camera gives {W}x{H} but the calibration is for {calib.image_width}x{calib.image_height}. "
                              "Use the same resolution (--width, --height) or check a different calibration.")
     out_dir = Path("captures") / f"{calib.camera_name}_check_{cio.run_stamp()}"
-    session = CheckSession(cols, rows, calib, out_dir, a["max_edge_width_px"], mirror)
+    session = CheckSession(cols, rows, calib, out_dir, a["max_edge_width_px"], mirror, rounds)
     _info(f"Check photos will be saved to {out_dir}. Follow the instructions in the window "
-          f"({len(CHECK_TARGETS)} photos: center, the four corners, tilted, close).")
+          f"({session.total} photos: center, the four corners, tilted, close"
+          + (f"; {session.rounds} rounds" if session.rounds > 1 else "") + ").")
     win = "camcal check"
     t0 = time.monotonic()
     k = 0
@@ -2902,6 +3072,168 @@ def run_check_capture(cfg: Dict[str, Any], calib: CalibrationResult, cols: int, 
         return None
     _info(f"Took {len(session.saved)} check photo(s) in {out_dir}")
     return out_dir
+
+
+# --------------------------------------------------------------------------- compare (repeatability)
+Z_GOOD, Z_OK = 2.0, 3.0  # parameter difference in combined sigmas
+ANGLE_GOOD_PX, ANGLE_OK_PX = 0.5, 1.0  # angle disagreement (rotation removed), in pixels
+
+
+@dataclasses.dataclass
+class CompareOutcome:
+    rows: List[Dict[str, Any]]  # per parameter: name, a, b, diff, sigma_a, sigma_b, z
+    max_z: Optional[float]
+    angle_px: float  # largest disagreement anywhere in the image, rotation removed, in pixels
+    angle_deg: float
+    frame_deg: float  # the same in the camera frame (rotation kept)
+    rotation_deg: float
+    grades: Dict[str, str]
+    verdict: str
+    out_dir: Path
+    summary: str
+
+
+def latest_runs(cfg: Dict[str, Any], n: int = 2) -> List[Path]:
+    """The n most recent run folders (with a calibration.yaml) for this camera, newest last."""
+    cam = Path(cfg["output_dir"]) / cfg["camera_name"]
+    runs = sorted(p for p in cam.glob("2*") if (p / "calibration.yaml").is_file()) if cam.is_dir() else []
+    if len(runs) < n:
+        raise InputError(
+            f"Found {len(runs)} calibration run(s) in {cam}; comparing needs two. Calibrate twice "
+            "(two separate sessions), or give two calibration files: python camcal.py compare A.yaml B.yaml"
+        )
+    return runs[-n:]
+
+
+def run_compare(cfg: Dict[str, Any], path_a: os.PathLike, path_b: os.PathLike) -> CompareOutcome:
+    """Two independent calibrations of the same camera: do they agree within their stated uncertainty?"""
+    pa, pb = _calib_file(path_a), _calib_file(path_b)
+    A, B = cio.load_calibration(pa), cio.load_calibration(pb)
+    if A.image_size != B.image_size:
+        raise ImageSizeError(f"A is for {A.image_width}x{A.image_height} images and B for {B.image_width}x{B.image_height}: "
+                             "they are not calibrations of the same camera setup.")
+    notes: List[str] = []
+    grades: Dict[str, str] = {}
+
+    # ---------------- parameters, in combined sigmas
+    rows_: List[Dict[str, Any]] = []
+    ua = A.metadata.get("uncertainty") if isinstance(A.metadata.get("uncertainty"), dict) else {}
+    ub = B.metadata.get("uncertainty") if isinstance(B.metadata.get("uncertainty"), dict) else {}
+    same_model = A.is_fisheye == B.is_fisheye and np.asarray(A.D).size == np.asarray(B.D).size
+    if same_model:
+        d_names = (cu.FISHEYE_D_NAMES if A.is_fisheye else cu.PINHOLE_D_NAMES)[: np.asarray(A.D).size]
+        names = list(cu.INTRINSIC_NAMES) + list(d_names)
+        lay = cu.ParamLayout(names, A.D, A.is_fisheye)
+        va, vb = lay.pack(A.K, A.D), lay.pack(B.K, B.D)
+        sa = dict(zip(ua.get("parameters", []), ua.get("sigma", []))) if ua.get("sigma") else {}
+        sb = dict(zip(ub.get("parameters", []), ub.get("sigma", []))) if ub.get("sigma") else {}
+        for k, n in enumerate(names):
+            fixed = n not in sa and n not in sb and va[k] == 0 and vb[k] == 0
+            if fixed:
+                continue  # a term both fits held at zero (tangential off)
+            s_a, s_b = sa.get(n), sb.get(n)
+            z = None
+            if s_a is not None and s_b is not None and (s_a > 0 or s_b > 0):
+                z = abs(vb[k] - va[k]) / math.hypot(s_a, s_b)
+            rows_.append({"name": n, "a": float(va[k]), "b": float(vb[k]), "diff": float(vb[k] - va[k]),
+                          "sigma_a": s_a, "sigma_b": s_b, "z": z})
+        zs = [r["z"] for r in rows_ if r["z"] is not None]
+        max_z = max(zs) if zs else None
+        if max_z is not None:
+            grades["params"] = _grade(max_z, Z_GOOD, Z_OK, False)
+        else:
+            notes.append("One of the files has no uncertainty section, so the parameters cannot be tested "
+                         "against their sigmas. Recalibrate with camcal to get one.")
+        for u, lab in ((ua, "A"), (ub, "B")):
+            if str(u.get("sigma_from", "")).startswith("analytic"):
+                notes.append(f"{lab}'s sigmas are the analytic estimate, which is optimistic; differences may look "
+                             "larger in sigmas than they are. Calibrate without --no-bootstrap.")
+    else:
+        max_z = None
+        notes.append(f"A uses {A.model} and B uses {B.model}: their parameters mean different things, so only the "
+                     "angles are compared.")
+
+    # ---------------- angles: where does each calibration say every pixel points?
+    W, H = A.image_size
+    uu, vv = np.meshgrid(np.linspace(0, W - 1, 41), np.linspace(0, H - 1, max(2, round(41 * H / W))))
+    pts = np.column_stack([uu.ravel(), vv.ravel()])
+    za, zb = cio.pixels_to_azel(pts, A), cio.pixels_to_azel(pts, B)
+    ok = np.all(np.isfinite(za), axis=1) & np.all(np.isfinite(zb), axis=1)
+    diff = (zb - za)[ok]
+    frame = np.hypot(diff[:, 0], diff[:, 1])
+    M = cu.rotation_effect(za[ok])
+    omega = np.linalg.lstsq(M.reshape(-1, 3), diff.reshape(-1), rcond=None)[0]
+    res = diff - np.einsum("nir,r->ni", M, omega)
+    res_n = np.hypot(res[:, 0], res[:, 1])
+    ifov = np.max(cio.pixel_angular_size(pts[ok], A), axis=1)
+    res_px = res_n / ifov
+    k_max = int(np.argmax(res_px))
+    u_m, v_m = pts[ok][k_max]
+    where = REGION_NAMES[min(2, int(v_m * 3 // H))][min(2, int(u_m * 3 // W))]
+    angle_px, angle_deg = float(res_px[k_max]), float(res_n[k_max])
+    frame_deg = float(frame.max())
+    rotation_deg = float(np.degrees(np.linalg.norm(omega)))
+    grades["angles"] = _grade(angle_px, ANGLE_GOOD_PX, ANGLE_OK_PX, False)
+
+    poor = [k for k, g in grades.items() if g == "POOR"]
+    verdict = "NOT REPEATABLE" if poor else ("REPEATABLE, with notes" if "OK" in grades.values() else "REPEATABLE")
+
+    out_dir = Path(cfg["output_dir"]) / A.camera_name / "compares" / cio.run_stamp()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / "compare.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["parameter", "a", "b", "b_minus_a", "sigma_a", "sigma_b", "difference_in_sigmas"])
+        for r in rows_:
+            w.writerow([r["name"], repr(r["a"]), repr(r["b"]), repr(r["diff"]),
+                        "" if r["sigma_a"] is None else r["sigma_a"], "" if r["sigma_b"] is None else r["sigma_b"],
+                        "" if r["z"] is None else f"{r['z']:.3f}"])
+
+    lines = [
+        f"Compare       A: {pa}  ({A.model}, {A.metadata.get('created', '')})",
+        f"              B: {pb}  ({B.model}, {B.metadata.get('created', '')})",
+        "",
+    ]
+    if rows_:
+        lines.append(f"{'Parameter':<11}{'A':>16}{'B':>16}{'B - A':>13}{'in sigmas':>11}")
+        for r in rows_:
+            big = abs(r["a"]) >= 10
+            f_ = (lambda x: f"{x:.2f}") if big else (lambda x: f"{x:.5f}")
+            pm = lambda v, s_: f_(v) + ("" if s_ is None else f" ±{s_:.2g}")  # noqa: E731
+            zt = "-" if r["z"] is None else f"{r['z']:.1f}" + (" !" if r["z"] > Z_OK else "")
+            lines.append(f"{r['name']:<11}{pm(r['a'], r['sigma_a']):>16}{pm(r['b'], r['sigma_b']):>16}"
+                         f"{f_(r['diff']):>13}{zt:>11}")
+        lines.append("")
+    table = []
+    if "params" in grades:
+        n_over = sum(1 for r in rows_ if r["z"] is not None and r["z"] > Z_GOOD)
+        worst = max((r for r in rows_ if r["z"] is not None), key=lambda r: r["z"])
+        over = "none" if n_over == 0 else str(n_over)
+        table.append(("Parameters", f"largest difference {max_z:.1f} sigma ({worst['name']}); {over} over {Z_GOOD:g} sigma",
+                      grades["params"], f"all within {Z_GOOD:g} sigma (OK: {Z_OK:g})"))
+    table.append(("Angles", f"{angle_px:.2f} px ({angle_deg:.4f} deg) at most, in the {where}",
+                  grades["angles"], f"under {ANGLE_GOOD_PX:g} px (OK up to {ANGLE_OK_PX:g}), rotation removed"))
+    w1 = max(len(t[0]) for t in table) + 2
+    w2 = max(len(t[1]) for t in table) + 2
+    lines.append(f"{'Test':<{w1}}{'Result':<{w2}}{'Grade':<7}Pass if")
+    for t in table:
+        lines.append(f"{t[0]:<{w1}}{t[1]:<{w2}}{t[2]:<7}{t[3]}")
+    lines.append(f"In the camera frame the two differ by up to {frame_deg:.4f} deg; {rotation_deg:.4f} deg of that is "
+                 "one common rotation (mostly the principal point), which a boresight calibration absorbs.")
+    for n_ in notes:
+        lines.append(f"Note: {n_}")
+    lines.append("")
+    lines.append(f"Verdict: {verdict}")
+    if "params" in poor:
+        lines.append("  - Some parameters differ by more than their uncertainty allows: something changed between the "
+                     "two sessions (focus, zoom, temperature), or the uncertainty is underestimated.")
+    if "angles" in poor:
+        lines.append(f"  - The two calibrations point pixels in the {where} in noticeably different directions. This "
+                     "usually means one or both had few board views there, so the lens model is guessing. Look at the "
+                     "coverage map in each run's report.png, capture more views there, and calibrate again.")
+    lines.append(f"Saved {out_dir}: compare.csv, summary.txt")
+    summary = "\n".join(lines) + "\n"
+    (out_dir / "summary.txt").write_text(summary, encoding="utf-8")
+    return CompareOutcome(rows_, max_z, angle_px, angle_deg, frame_deg, rotation_deg, grades, verdict, out_dir, summary)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -2971,6 +3303,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  calibrate   calibrate from a video file or a folder of images\n"
             "  inspect     show a calibration (the latest one by default)\n"
             "  check       test a calibration on new photos (guides you if you give none)\n"
+            "  compare     do two calibrations of the same camera agree? (repeatability)\n"
             "  record      record a plain video with a live overlay\n"
             "  board       make a printable checkerboard (PDF + PNG)\n"
             "advanced:\n"
@@ -3030,9 +3363,12 @@ def build_parser() -> argparse.ArgumentParser:
                                    "straight after undistortion. Without a folder or video, opens the camera and guides "
                                    "you through 7 photos (center, four corners, tilted, close).",
                        epilog="examples:\n  python camcal.py check                      # guided, latest calibration\n"
+                              "  python camcal.py check --rounds 2             # 14 photos, for a report\n"
                               "  python camcal.py check new_photos/ --calibration calib_out/blackfly/latest.yaml")
     s.add_argument("source", nargs="?", help="folder of new photos or a video (default: open the camera and guide you)")
     s.add_argument("--calibration", help="calibration YAML to check (default: the latest)")
+    s.add_argument("--rounds", type=int, default=1,
+                   help="guided mode: rounds of the 7 photos (2 = 14 photos; recommended for a report)")
     s.add_argument("--views", type=int, default=CHECK_VIEWS, help=f"most photos to check (default {CHECK_VIEWS})")
     s.add_argument("--device", help="camera number (default 0) or a video file to replay")
     s.add_argument("--width", type=int, help="requested width (default: the calibration's)")
@@ -3043,6 +3379,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-edge-width", dest="max_edge_width", metavar="PX",
                    help="skip photos blurrier than this (default 4.0; 'none' turns the check off)")
     s.add_argument("--limit-frames", type=int, help=argparse.SUPPRESS)
+    _add_settings(s, solver=False)
+
+    s = sub.add_parser("compare", help="do two calibrations of the same camera agree? (repeatability)",
+                       formatter_class=fmt,
+                       description="Compares two independent calibrations of the same camera: each parameter's "
+                                   "difference in combined sigmas, and how differently they point each pixel "
+                                   "(with one common rotation removed, since a boresight calibration absorbs it).",
+                       epilog="examples:\n  python camcal.py compare --camera-name blackfly   # the two latest runs\n"
+                              "  python camcal.py compare calib_out/blackfly/20261203_101500 calib_out/blackfly/20261203_140200")
+    s.add_argument("calibrations", nargs="*", metavar="CALIBRATION",
+                   help="two calibration files or run folders (default: the two latest runs for --camera-name)")
     _add_settings(s, solver=False)
 
     s = sub.add_parser("record", help="record a plain video", formatter_class=fmt,
@@ -3107,7 +3454,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "check":
             if args.views < 1:
                 raise ConfigError("--views must be at least 1.")
-            calib_path = Path(args.calibration) if args.calibration else find_latest_calibration(cfg)
+            if not 1 <= args.rounds <= CHECK_MAX_ROUNDS:
+                raise ConfigError(f"--rounds must be 1 to {CHECK_MAX_ROUNDS}.")
+            calib_path = _calib_file(args.calibration) if args.calibration else find_latest_calibration(cfg)
             calib = cio.load_calibration(calib_path)
             cols, rows, square = _check_board(cfg, calib, bool(getattr(args, "board", None)),
                                               getattr(args, "square", None) is not None)
@@ -3118,11 +3467,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     size = (args.width or calib.image_width, args.height or calib.image_height)
                 device = args.device if args.device is not None else a["record_device"]
                 source = run_check_capture(cfg, calib, cols, rows, device, show_window=not args.no_window,
-                                           mirror=not args.no_mirror, size=size, limit_frames=args.limit_frames)
+                                           mirror=not args.no_mirror, size=size, limit_frames=args.limit_frames,
+                                           rounds=args.rounds)
                 if source is None:
                     return 2
             outcome = run_check(cfg, source, calib_path, (cols, rows, square), args.views)
             print(outcome.summary, end="")
+            return 0
+        if args.command == "compare":
+            if not args.calibrations:
+                pa, pb = latest_runs(cfg)
+            elif len(args.calibrations) == 2:
+                pa, pb = args.calibrations
+            else:
+                raise ConfigError("Give two calibrations to compare, or none to compare the two latest runs.")
+            print(run_compare(cfg, pa, pb).summary, end="")
             return 0
         if args.command == "inspect":
             if args.target_size is not None and not (args.target_size > 0 and args.min_pixels > 0):

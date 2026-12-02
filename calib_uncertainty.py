@@ -442,6 +442,7 @@ def residual_stats(rs: ResidualSet, principal_point: Tuple[float, float], r_max:
     return {
         "views": len(keep), "corners": int(len(e)),
         "rms": float(np.sqrt(np.mean(e ** 2))),
+        "mean": float(np.mean(e)),  # MATLAB's "mean reprojection error"
         "rms_du": float(np.sqrt(np.mean(d[:, 0] ** 2))), "rms_dv": float(np.sqrt(np.mean(d[:, 1] ** 2))),
         "mean_du": float(np.mean(d[:, 0])), "mean_dv": float(np.mean(d[:, 1])),
         "std_du": float(np.std(d[:, 0], ddof=1)) if len(d) > 1 else 0.0,
