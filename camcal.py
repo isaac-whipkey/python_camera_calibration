@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import collections
 import concurrent.futures
+import csv
 import dataclasses
 import json
 import math
@@ -37,6 +38,7 @@ from calib_io import (
     CalibrationResult,
     CamcalError,
     ConfigError,
+    ImageSizeError,
     InputError,
 )
 
@@ -1411,6 +1413,11 @@ def run_calibration(
             save_report_png(run_dir / "report.png", ds, final, cell_counts, coverage, result, raw)
         except Exception as e:  # the report is a nice-to-have; never fail the run for it
             _err(f"Note: could not draw report.png ({type(e).__name__}: {e}).")
+        try:
+            save_poses_png(run_dir / "poses.png", ds.obj, cols, fit.rvecs, fit.tvecs, fit.K, ds.image_size,
+                           "m" if b["square_size_m"] else "board squares", "Calibration views")
+        except Exception as e:
+            _err(f"Note: could not draw poses.png ({type(e).__name__}: {e}).")
 
     return RunOutcome(result, run_dir, yaml_path, latest, summary, rms_grade, cov_grade, tilt_grade,
                       None if stability is None else stability["stable"])
@@ -2248,6 +2255,655 @@ def run_inspect(cfg: Dict[str, Any], path: Optional[str], image: Optional[str], 
 
 
 # --------------------------------------------------------------------------- CLI
+# --------------------------------------------------------------------------- check (validate on new photos)
+CHECK_VIEWS = 8  # most photos in one check
+STRAIGHT_GOOD_PX, STRAIGHT_OK_PX = 1.0, 2.0
+CHECK_PLOT_WIDTH = 1600  # photos are shrunk to this width in check.png
+CHECK_MIN_VIEWS = 1
+CHECK_TARGETS = (
+    ("center", "Hold the board in the CENTER of the screen, facing the camera"),
+    ("top_left", "Move the board to the TOP-LEFT corner of the screen"),
+    ("top_right", "Move the board to the TOP-RIGHT corner of the screen"),
+    ("bottom_left", "Move the board to the BOTTOM-LEFT corner of the screen"),
+    ("bottom_right", "Move the board to the BOTTOM-RIGHT corner of the screen"),
+    ("tilted", "Hold the board near the center, TILTED 30-50 degrees"),
+    ("close", "Bring the board CLOSE, so it fills most of the screen"),
+)
+_NICE_MAGNIFY = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000)
+
+
+def line_deviation(points: np.ndarray) -> float:
+    """Largest distance (px) of the points from their best-fit straight line (total least squares)."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    c = p.mean(axis=0)
+    _u, _s, vt = np.linalg.svd(p - c, full_matrices=False)
+    return float(np.max(np.abs((p - c) @ vt[1])))
+
+
+def grid_straightness(corners: np.ndarray, cols: int, rows: int) -> float:
+    """Worst deviation from straight over every row and column of board corners (px)."""
+    g = np.asarray(corners, dtype=np.float64).reshape(rows, cols, 2)
+    return max([line_deviation(g[r]) for r in range(rows)] + [line_deviation(g[:, c]) for c in range(cols)])
+
+
+def _to_pixels(xy: np.ndarray, P: np.ndarray) -> np.ndarray:
+    """Normalized image coordinates -> pixels of an ideal (distortion-free) camera with matrix P."""
+    return np.column_stack([P[0, 0] * xy[:, 0] + P[0, 1] * xy[:, 1] + P[0, 2], P[1, 1] * xy[:, 1] + P[1, 2]])
+
+
+@dataclasses.dataclass
+class CheckView:
+    frame_id: str
+    corners: np.ndarray  # detected (P, 2)
+    pred: np.ndarray  # predicted with K, D and the solved pose
+    pinhole: np.ndarray  # predicted with K, no distortion, same pose
+    rvec: np.ndarray
+    tvec: np.ndarray
+    straight_before: float  # px, in the photo
+    straight_after: float  # px, after undistortion (ideal camera with the same K)
+    distance: float  # board center from the camera, in board units
+    tilt: float  # degrees
+    preview: Optional[np.ndarray] = None  # RGB, shrunk by `scale`
+    undist_preview: Optional[np.ndarray] = None
+    undist_corners: Optional[np.ndarray] = None  # in undistorted-image pixels (full size)
+    scale: float = 1.0
+
+    @property
+    def err(self) -> np.ndarray:
+        d = self.corners - self.pred
+        return np.hypot(d[:, 0], d[:, 1])
+
+    @property
+    def rms(self) -> float:
+        return float(np.sqrt(np.mean(self.err ** 2)))
+
+    @property
+    def distortion_shift(self) -> float:
+        """How far the lens distortion moves these corners (px): prediction with D vs without."""
+        d = self.pred - self.pinhole
+        return float(np.max(np.hypot(d[:, 0], d[:, 1])))
+
+
+@dataclasses.dataclass
+class CheckOutcome:
+    views: List[CheckView]
+    rms: float
+    rms_grade: str
+    straight_after: float
+    straight_before: float
+    straight_grade: str
+    out_dir: Path
+    summary: str
+
+
+def _magnify_for(views: Sequence[CheckView], width: int) -> int:
+    """Arrow magnification so the larger errors show as roughly 4% of the image width."""
+    e = np.concatenate([v.err for v in views])
+    p95 = float(np.percentile(e, 95)) if e.size else 0.0
+    if p95 <= 0:
+        return 1
+    want = 0.04 * width / p95
+    return max([m for m in _NICE_MAGNIFY if m <= want] or [1])
+
+
+def analyze_check_views(calib: CalibrationResult, dets: Sequence[Detection], cols: int, rows: int,
+                        square: Optional[float], frames: Optional[Dict[int, np.ndarray]] = None) -> Tuple[List[CheckView], List[str]]:
+    """Solve each board's pose with K and D fixed, then compare predictions with what was detected."""
+    model = "equidistant" if calib.is_fisheye else calib.model
+    K = np.asarray(calib.K, dtype=np.float64)
+    D = np.asarray(calib.D, dtype=np.float64)
+    ds = Dataset(list(dets), cols, rows, square, calib.image_size)
+    center = np.array([(cols - 1) / 2.0, (rows - 1) / 2.0, 0.0]) * (square or 1.0)
+    und = cio.Undistorter(calib, balance=1.0) if frames else None
+    views: List[CheckView] = []
+    notes: List[str] = []
+    for d in dets:
+        c = np.asarray(d.corners, dtype=np.float64)
+        pose = solve_pose(model, ds, c, K, D)
+        if pose is None:
+            notes.append(f"{d.frame_id}: the board's position could not be solved; skipped.")
+            continue
+        r, t = pose
+        pred = project_points(model, ds.obj, r, t, K, D)
+        pin, _ = cv2.projectPoints(ds.obj, r, t, K, np.zeros(5))
+        xy = cio.undistort_normalized(c, calib)
+        if not np.all(np.isfinite(xy)) or not np.all(np.isfinite(pred)):
+            notes.append(f"{d.frame_id}: some corners could not be undistorted; skipped.")
+            continue
+        R, _ = cv2.Rodrigues(np.asarray(r, dtype=np.float64).reshape(3, 1))
+        cc_ = R @ center + np.asarray(t, dtype=np.float64).reshape(3)
+        v = CheckView(
+            frame_id=d.frame_id, corners=c, pred=pred, pinhole=np.asarray(pin, np.float64).reshape(-1, 2),
+            rvec=np.asarray(r, np.float64).reshape(3), tvec=np.asarray(t, np.float64).reshape(3),
+            straight_before=grid_straightness(c, cols, rows), straight_after=grid_straightness(_to_pixels(xy, K), cols, rows),
+            distance=float(np.linalg.norm(cc_)), tilt=float(view_angles([r], [t], center)[0]),
+        )
+        if frames is not None and d.index in frames and und is not None:
+            img = frames[d.index]
+            W = img.shape[1]
+            s = min(1.0, CHECK_PLOT_WIDTH / float(W))
+            shrink = (lambda im: cv2.resize(im, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)) if s < 1 else (lambda im: im)
+            v.preview = cv2.cvtColor(shrink(img), cv2.COLOR_BGR2RGB)
+            v.undist_preview = cv2.cvtColor(shrink(und.undistort(img)), cv2.COLOR_BGR2RGB)
+            v.undist_corners = _to_pixels(xy, und.new_camera_matrix)
+            v.scale = s
+        views.append(v)
+    return views, notes
+
+
+def save_check_png(path: Path, views: Sequence[CheckView], calib: CalibrationResult, cols: int, rows: int) -> None:
+    plt = _pyplot()
+    W, H = calib.image_size
+    n = len(views)
+    mag = _magnify_for(views, W)
+    fig_w = 18.0
+    row_h = fig_w / 3.0 * H / W + 0.75
+    fig, axes = plt.subplots(n, 3, figsize=(fig_w, row_h * n), squeeze=False)
+    fig.patch.set_facecolor("white")
+    dot = dict(s=10, facecolors="white", edgecolors=C_TEXT, linewidths=0.6, zorder=3)
+    for i, v in enumerate(views):
+        s = v.scale
+        # 1. prediction with K and D vs detection
+        ax = axes[i, 0]
+        if v.preview is not None:
+            ax.imshow(v.preview)
+        p, c = v.pred * s, v.corners * s
+        dd = (v.corners - v.pred) * mag * s
+        ax.quiver(p[:, 0], p[:, 1], dd[:, 0], dd[:, 1], angles="xy", scale_units="xy", scale=1, color=C_ORANGE,
+                  width=0.0035, headwidth=4, zorder=4)
+        ax.scatter(c[:, 0], c[:, 1], **dot)
+        ax.set_title(f"{v.frame_id}: K and D predict the corners to {v.rms:.2f} px RMS, max {float(v.err.max()):.2f} px\n"
+                     f"(orange arrows = error, magnified x{mag})", fontsize=9, color=C_TEXT)
+        # 2. what the distortion does: the same prediction with D = 0
+        ax = axes[i, 1]
+        if v.preview is not None:
+            ax.imshow(v.preview)
+        q = v.pinhole * s
+        for a_, b_ in zip(c, q):
+            ax.plot([a_[0], b_[0]], [a_[1], b_[1]], color=C_BLUE, linewidth=0.8, zorder=2)
+        ax.scatter(q[:, 0], q[:, 1], s=12, marker="x", color=C_BLUE, linewidths=1.0, zorder=4)
+        ax.scatter(c[:, 0], c[:, 1], **dot)
+        ax.set_title(f"Without distortion (D = 0, same K and pose): off by up to {v.distortion_shift:.1f} px\n"
+                     "(blue x = where an ideal lens would put each corner; actual size)", fontsize=9, color=C_TEXT)
+        # 3. undistorted: rows and columns should be straight
+        ax = axes[i, 2]
+        if v.undist_preview is not None and v.undist_corners is not None:
+            ax.imshow(v.undist_preview)
+            u = v.undist_corners.reshape(rows, cols, 2) * s
+            lines = [u[r] for r in range(rows)] + [u[:, k] for k in range(cols)]
+            for pts in lines:
+                m = pts.mean(axis=0)
+                _u, _s, vt = np.linalg.svd(pts - m, full_matrices=False)
+                proj = (pts - m) @ vt[0]
+                a_, b_ = m + vt[0] * (proj.min() - 0.3 * np.ptp(proj) / max(1, len(pts) - 1)), \
+                    m + vt[0] * (proj.max() + 0.3 * np.ptp(proj) / max(1, len(pts) - 1))
+                ax.plot([a_[0], b_[0]], [a_[1], b_[1]], color=C_GREEN, linewidth=0.8, zorder=2)
+            ax.scatter(u[..., 0].ravel(), u[..., 1].ravel(), **dot)
+        ax.set_title(f"Undistorted with K and D: rows and columns within {v.straight_after:.2f} px of straight\n"
+                     f"(in the photo: {v.straight_before:.2f} px; green = straight lines through the corners)",
+                     fontsize=9, color=C_TEXT)
+        for ax in axes[i]:
+            ax.set_xlim(0, W * s)
+            ax.set_ylim(H * s, 0)
+            ax.axis("off")
+    fig.suptitle(f"{calib.camera_name}: what K and D do on {n} new photo(s)", fontsize=13, color=C_TEXT)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.35 / (row_h * n)))
+    fig.savefig(path, dpi=80)
+    plt.close(fig)
+
+
+def save_poses_png(path: Path, obj: np.ndarray, cols: int, rvecs: Sequence[Any], tvecs: Sequence[Any],
+                   K: np.ndarray, image_size: Tuple[int, int], units: str, title: str,
+                   labels: Optional[Sequence[str]] = None) -> None:
+    """Camera at the origin and every board where it was (like MATLAB's showExtrinsics).
+
+    Plotted as right (x), forward (z) and up (-y) from the camera.
+    """
+    plt = _pyplot()
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection  # noqa: F401  (registers the 3-D projection)
+
+    idx = [0, cols - 1, len(obj) - 1, len(obj) - cols]  # inner-corner rectangle
+    boards = []
+    for r, t in zip(rvecs, tvecs):
+        R, _ = cv2.Rodrigues(np.asarray(r, dtype=np.float64).reshape(3, 1))
+        X = (R @ obj[idx].T).T + np.asarray(t, dtype=np.float64).reshape(1, 3)
+        boards.append(np.column_stack([X[:, 0], X[:, 2], -X[:, 1]]))  # right, forward, up
+    if not boards:
+        return
+    allp = np.concatenate(boards)
+    centers = np.array([b.mean(axis=0) for b in boards])
+    dist = np.linalg.norm(centers, axis=1)
+    depth = 0.25 * float(np.median(dist))
+    W, H = image_size
+    Kinv = np.linalg.inv(np.asarray(K, dtype=np.float64))
+    fr = []
+    for u, v in ((0, 0), (W, 0), (W, H), (0, H)):
+        ray = Kinv @ np.array([u, v, 1.0])
+        ray = ray / ray[2] * depth
+        fr.append([ray[0], ray[2], -ray[1]])
+    fr = np.array(fr)
+    n = len(boards)
+    colors = plt.get_cmap("Blues")(np.linspace(0.45, 0.9, n)) if labels is None else [C_ORANGE] * n
+
+    fig = plt.figure(figsize=(18, 6))
+    fig.patch.set_facecolor("white")
+    ax = fig.add_subplot(1, 3, 1, projection="3d")
+    for b, col in zip(boards, colors):
+        ax.add_collection3d(Poly3DCollection([b], facecolors=[col], edgecolors=[C_TEXT], linewidths=0.4, alpha=0.35))
+    for p in fr:
+        ax.plot([0, p[0]], [0, p[1]], [0, p[2]], color=C_TEXT, linewidth=1)
+    ax.plot(*np.vstack([fr, fr[:1]]).T, color=C_TEXT, linewidth=1)
+    pts = np.vstack([allp, fr, np.zeros((1, 3))])
+    mid = (pts.max(axis=0) + pts.min(axis=0)) / 2
+    half = float(np.max(pts.max(axis=0) - pts.min(axis=0))) / 2 * 1.05
+    ax.set_xlim(mid[0] - half, mid[0] + half)
+    ax.set_ylim(mid[1] - half, mid[1] + half)
+    ax.set_zlim(mid[2] - half, mid[2] + half)
+    ax.set_box_aspect((1, 1, 1))
+    ax.view_init(elev=20, azim=-60)
+    ax.set_xlabel(f"right ({units})", fontsize=8)
+    ax.set_ylabel(f"forward ({units})", fontsize=8)
+    ax.set_zlabel(f"up ({units})", fontsize=8)
+    ax.tick_params(labelsize=7)
+    ax.set_title("3-D view (camera at the origin)", fontsize=10, color=C_TEXT)
+
+    for k, (i, j, name, xl, yl) in enumerate(((0, 1, "Seen from above", "right", "forward"),
+                                              (1, 2, "Seen from the side", "forward", "up"))):
+        ax = fig.add_subplot(1, 3, 2 + k)
+        for b, col in zip(boards, colors):
+            loop = np.vstack([b, b[:1]])
+            ax.fill(loop[:, i], loop[:, j], color=col, alpha=0.25, linewidth=0)
+            ax.plot(loop[:, i], loop[:, j], color=C_TEXT, linewidth=0.5)
+        cam = np.vstack([[0, 0, 0], fr[[0, 1]] if k == 0 else fr[[1, 2]], [0, 0, 0]])
+        ax.plot(cam[:, i], cam[:, j], color=C_TEXT, linewidth=1.2)
+        ax.plot([0], [0], marker="o", color=C_TEXT, markersize=4)
+        if labels is not None:
+            for c_, lab in zip(centers, labels):
+                ax.annotate(lab, (c_[i], c_[j]), fontsize=7, color=C_TEXT, ha="center", va="center")
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.set_xlabel(f"{xl} ({units})", fontsize=9, color=C_TEXT2)
+        ax.set_ylabel(f"{yl} ({units})", fontsize=9, color=C_TEXT2)
+        ax.tick_params(labelsize=8, colors=C_TEXT2)
+        for s_ in ("top", "right"):
+            ax.spines[s_].set_visible(False)
+        ax.set_title(name, fontsize=10, color=C_TEXT)
+    fig.suptitle(f"{title}: {n} board position(s), {dist.min():.2f}-{dist.max():.2f} {units} from the camera",
+                 fontsize=12, color=C_TEXT)
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+def _check_board(cfg: Dict[str, Any], calib: CalibrationResult, args_board: bool, args_square: bool) -> Tuple[int, int, Optional[float]]:
+    """Board from the command line if given, else the one the calibration used, else the config."""
+    saved = calib.metadata.get("board") if isinstance(calib.metadata.get("board"), dict) else {}
+    b = cfg["board"]
+    cols, rows = b["cols"], b["rows"]
+    if not args_board and saved.get("cols") and saved.get("rows"):
+        cols, rows = int(saved["cols"]), int(saved["rows"])
+    square = b["square_size_m"]
+    if not args_square and saved.get("square_size_m"):
+        square = float(saved["square_size_m"])
+    return cols, rows, square
+
+
+def run_check(cfg: Dict[str, Any], source_path: os.PathLike, calibration: Optional[os.PathLike] = None,
+              board: Optional[Tuple[int, int, Optional[float]]] = None, max_views: int = CHECK_VIEWS,
+              progress: bool = True, make_plots: bool = True) -> CheckOutcome:
+    """Test a calibration on photos it has never seen: predicted vs detected corners, and straightness."""
+    a = cfg["advanced"]
+    calib_path = Path(calibration) if calibration else find_latest_calibration(cfg)
+    calib = cio.load_calibration(calib_path)
+    cols, rows, square = board or _check_board(cfg, calib, False, False)
+    src_path = Path(source_path)
+    if not src_path.exists():
+        raise InputError(f"Not found: {src_path}")
+    source = cio.FrameSource(src_path, a["frame_stride"], a["fps"])
+    dets, counts, size = detect_all_frames(source, cols, rows, a["detector"], a["workers"], progress)
+    if tuple(size) != tuple(calib.image_size):
+        raise ImageSizeError(
+            f"These images are {size[0]}x{size[1]} but the calibration is for {calib.image_width}x{calib.image_height}. "
+            "Check with photos from the same camera at the same resolution."
+        )
+    if not dets:
+        raise InputError(f"No {cols}x{rows} board found in {source.describe()}. Is --board right? "
+                         "Count INNER corners (squares minus 1).")
+    max_edge = a["max_edge_width_px"]
+    sharp = [d for d in dets if max_edge is None or d.edge_width is None or d.edge_width <= max_edge]
+    notes: List[str] = []
+    if len(sharp) < len(dets):
+        notes.append(f"{len(dets) - len(sharp)} blurry photo(s) skipped (board edge wider than {max_edge:g} px).")
+    if not sharp:
+        raise InputError("Every photo with the board is too blurry. Hold the board still, add light, "
+                         "or allow more blur with --max-edge-width 6.")
+    if len(sharp) > max_views:  # most varied photos, like the calibration's own selection
+        W, H = size
+        F = np.stack([pose_features(d.corners, cols, rows, W, H) for d in sharp])
+        pick = farthest_point_sample(F, list(range(len(sharp))), max_views, seed=SEED)
+        sharp = [sharp[i] for i in sorted(pick)]
+    frames = source.read_frames([d.index for d in sharp]) if make_plots else None
+    views, more = analyze_check_views(calib, sharp, cols, rows, square, frames)
+    notes += more
+    if not views:
+        raise CalibrationFailed("No photo could be checked: the board's position could not be solved in any of them.")
+
+    err = np.concatenate([v.err for v in views])
+    rms = float(np.sqrt(np.mean(err ** 2)))
+    rms_grade = _grade(rms, RMS_GOOD, RMS_OK, False)
+    s_after = max(v.straight_after for v in views)
+    s_before = max(v.straight_before for v in views)
+    s_grade = _grade(s_after, STRAIGHT_GOOD_PX, STRAIGHT_OK_PX, False)
+    units = "m" if square else "board squares"
+    behind = [v.frame_id for v in views if v.tvec[2] <= 0]
+
+    out_dir = Path(cfg["output_dir"]) / calib.camera_name / "checks" / cio.run_stamp()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files: List[str] = []
+    with open(out_dir / "check_results.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["photo", "error_rms_px", "error_max_px", "distortion_shift_max_px", "straight_before_px",
+                    "straight_after_px", f"distance_{'m' if square else 'squares'}", "tilt_deg"])
+        for v in views:
+            w.writerow([v.frame_id, f"{v.rms:.4f}", f"{float(v.err.max()):.4f}", f"{v.distortion_shift:.3f}",
+                        f"{v.straight_before:.4f}", f"{v.straight_after:.4f}", f"{v.distance:.4f}", f"{v.tilt:.2f}"])
+    files.append("check_results.csv")
+    if make_plots:
+        for name, fn in (
+            ("check.png", lambda p: save_check_png(p, views, calib, cols, rows)),
+            ("poses.png", lambda p: save_poses_png(p, Dataset(sharp, cols, rows, square, size).obj, cols,
+                                                    [v.rvec for v in views], [v.tvec for v in views], calib.K,
+                                                    calib.image_size, units, "Check photos",
+                                                    labels=[str(k + 1) for k in range(len(views))])),
+        ):
+            try:
+                fn(out_dir / name)
+                files.append(name)
+            except Exception as e:  # pictures are a nice-to-have; the numbers are already saved
+                _err(f"Note: could not draw {name} ({type(e).__name__}: {e}).")
+
+    name_w = max(18, max(len(v.frame_id) for v in views) + 2)
+    lines = [
+        f"Check         {calib_path} on {len(views)} new photo(s) from {_source_label(src_path)}",
+        "",
+        f"{'#':>2}  {'Photo':<{name_w}}{'Error RMS':>10}{'max':>8}{'D moves corners':>18}{'Rows bowed -> after':>24}",
+    ]
+    for k, v in enumerate(views):
+        lines.append(f"{k + 1:>2}  {v.frame_id:<{name_w}}{v.rms:>7.2f} px{float(v.err.max()):>8.2f}"
+                     f"{'up to ' + format(v.distortion_shift, '.1f') + ' px':>18}"
+                     f"{format(v.straight_before, '.2f') + ' -> ' + format(v.straight_after, '.2f') + ' px':>24}")
+    lines.append("")
+    ref = f"   (calibration's own held-out check: {calib.validation_rms:.2f} px)" if calib.validation_rms is not None else ""
+    lines.append(f"Prediction    {rms:.2f} px RMS over {len(views)} photo(s) -> {rms_grade}{ref}")
+    lines.append(f"Straightness  rows and columns within {s_after:.2f} px of straight after undistortion "
+                 f"(up to {s_before:.2f} px bowed in the photos) -> {s_grade}")
+    dmin, dmax = min(v.distance for v in views), max(v.distance for v in views)
+    if behind:
+        lines.append(f"Poses         ! board solved BEHIND the camera in {', '.join(behind)}: the calibration or --board is wrong")
+    else:
+        lines.append(f"Poses         every board in front of the camera, {dmin:.2f}-{dmax:.2f} {units} away"
+                     + ("" if square else " (add --square to get meters)"))
+    for n_ in notes:
+        lines.append(f"Note: {n_}")
+    lines.append("")
+    if rms_grade == "POOR" or s_grade == "POOR" or behind:
+        lines.append("Verdict: the calibration does NOT describe this camera well. Check that the camera settings "
+                     "(resolution, zoom, focus) are the same as when you calibrated; if they are, calibrate again.")
+    elif rms_grade == "OK" or s_grade == "OK":
+        lines.append("Verdict: usable. K and D predict new photos to within about a pixel.")
+    else:
+        lines.append("Verdict: the calibration holds up on new photos.")
+    lines.append(f"Saved {out_dir}: {', '.join(files)}")
+    summary = "\n".join(lines) + "\n"
+    (out_dir / "summary.txt").write_text(summary, encoding="utf-8")
+    return CheckOutcome(views, rms, rms_grade, s_after, s_before, s_grade, out_dir, summary)
+
+
+class CheckSession:
+    """Guides the user through a few check photos (center, corners, tilted, close). No window code."""
+
+    def __init__(self, cols: int, rows: int, calib: CalibrationResult, out_dir: Path,
+                 max_edge_width: Optional[float], mirror: bool = True):
+        self.cols, self.rows = cols, rows
+        self.calib = calib
+        self.W, self.H = calib.image_size
+        self.out_dir = Path(out_dir)
+        self.max_edge = max_edge_width
+        self.mirror = mirror
+        self.taken: List[str] = []  # target names with a saved photo
+        self.saved: List[str] = []  # file names
+        self.skipped: List[str] = []
+        self.prev: Optional[np.ndarray] = None
+        self.last_save_t = -1e9
+        self.still_px = CAPTURE_STILL_PX * max(1.0, self.W / 1280.0)
+        self.obj = make_object_points(cols, rows, 1.0)
+        self.center = np.array([(cols - 1) / 2.0, (rows - 1) / 2.0, 0.0])
+
+    def remaining(self) -> List[Tuple[str, str]]:
+        return [t for t in CHECK_TARGETS if t[0] not in self.taken and t[0] not in self.skipped]
+
+    @property
+    def done(self) -> bool:
+        return not self.remaining()
+
+    @property
+    def target(self) -> Tuple[str, str]:
+        """The photo the window asks for next (any remaining one is accepted)."""
+        rem = self.remaining()
+        return rem[0] if rem else CHECK_TARGETS[-1]
+
+    def tilt(self, corners: np.ndarray) -> float:
+        xy = cio.undistort_normalized(corners, self.calib)
+        if not np.all(np.isfinite(xy)):
+            return 0.0
+        try:
+            ok, r, t = cv2.solvePnP(self.obj, xy, np.eye(3), np.zeros(5), flags=cv2.SOLVEPNP_IPPE)
+        except cv2.error:
+            return 0.0
+        return float(view_angles([r], [t], self.center)[0]) if ok else 0.0
+
+    def _display(self, corners: np.ndarray) -> np.ndarray:
+        """Corner positions as seen on the (possibly mirrored) screen."""
+        c = np.asarray(corners, dtype=np.float64).copy()
+        if self.mirror:
+            c[:, 0] = self.W - 1 - c[:, 0]
+        return c
+
+    def target_reached(self, name: str, corners: np.ndarray, tilt: float) -> Tuple[bool, str]:
+        """Is the board where this target wants it (in screen terms)? Returns (ok, hint)."""
+        c = self._display(corners)
+        W, H = self.W, self.H
+        cen = c.mean(axis=0)
+        span = c.max(axis=0) - c.min(axis=0)
+        if name == "center":
+            ok = abs(cen[0] - W / 2) < 0.15 * W and abs(cen[1] - H / 2) < 0.15 * H
+            if ok and tilt >= 20:
+                return False, "Face the board straight at the camera"
+            return ok, "Move the board to the center"
+        if name in ("top_left", "top_right", "bottom_left", "bottom_right"):
+            cx = 0.0 if name.endswith("left") else W - 1.0
+            cy = 0.0 if name.startswith("top") else H - 1.0
+            near = float(np.min(np.hypot(c[:, 0] - cx, c[:, 1] - cy))) < 0.15 * math.hypot(W, H)
+            side = (cen[0] < W / 2) == name.endswith("left") and (cen[1] < H / 2) == name.startswith("top")
+            return near and side, "Move the board further into the corner (blue box)"
+        if name == "tilted":
+            middle = abs(cen[0] - W / 2) < 0.25 * W and abs(cen[1] - H / 2) < 0.25 * H
+            if not middle:
+                return False, "Bring the board nearer the center"
+            return tilt >= TILT_DEG + 5, f"Tilt the board more ({tilt:.0f} deg now, need 30)"
+        if name == "close":
+            return bool(span[0] >= 0.6 * W or span[1] >= 0.6 * H), "Bring the board closer"
+        return False, ""
+
+    def skip(self) -> None:
+        if not self.done:
+            self.skipped.append(self.target[0])
+
+    def process(self, bgr: np.ndarray, t: float, force: bool = False) -> Dict[str, Any]:
+        gray = _to_gray(bgr)
+        corners = detect_board_fast(gray, self.cols, self.rows)
+        state: Dict[str, Any] = {"corners": corners, "saved": False}
+        if self.done:
+            state["status"] = "All photos taken"
+            return state
+        if corners is None:
+            self.prev = None
+            state["status"] = "Show the whole board to the camera"
+            return state
+        motion = None
+        if self.prev is not None:
+            motion = float(min(np.mean(np.linalg.norm(corners - self.prev, axis=1)),
+                               np.mean(np.linalg.norm(corners[::-1] - self.prev, axis=1))))
+        self.prev = corners
+        edge = board_edge_width(gray, self.cols, self.rows, corners)
+        tilt = self.tilt(corners)
+        want = self.target[0]
+        ok, hint = self.target_reached(want, corners, tilt)
+        if not ok:  # any other photo still needed counts too, in any order
+            for name, _txt in self.remaining():
+                if name != want and self.target_reached(name, corners, tilt)[0]:
+                    want, ok = name, True
+                    break
+        sharp = self.max_edge is None or edge is None or edge <= self.max_edge
+        still = motion is not None and motion <= self.still_px
+        if not force:
+            if not ok:
+                state["status"] = hint
+                return state
+            if not sharp:
+                state["status"] = f"Too blurry ({edge:.1f} px): hold still or add light"
+                return state
+            if not still or t - self.last_save_t < CAPTURE_MIN_GAP_S:
+                state["status"] = "Good spot. Hold still..."
+                return state
+        label = want  # file names describe the saved (unmirrored) photo, not the mirrored screen
+        if self.mirror and want.endswith(("left", "right")):
+            label = want.replace("left", "R").replace("right", "left").replace("R", "right")
+        name = f"check_{len(self.saved) + 1:02d}_{label}.png"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(str(self.out_dir / name), bgr):
+            raise InputError(f"Could not write {self.out_dir / name}. Check the folder is writable.")
+        self.saved.append(name)
+        self.taken.append(want)
+        self.last_save_t = t
+        state.update(saved=True, status=f"Saved photo {len(self.saved)} ({want.replace('_', ' ')})")
+        return state
+
+    def target_box(self) -> Optional[Tuple[int, int, int, int]]:
+        """Screen rectangle to show for the current target."""
+        if self.done:
+            return None
+        W, H = self.W, self.H
+        name = self.target[0]
+        bw, bh = int(0.35 * W), int(0.35 * H)
+        if name in ("center", "tilted"):
+            return (W - bw) // 2, (H - bh) // 2, (W + bw) // 2, (H + bh) // 2
+        if name == "close":
+            return int(0.15 * W), int(0.15 * H), int(0.85 * W), int(0.85 * H)
+        x0 = 0 if name.endswith("left") else W - bw
+        y0 = 0 if name.startswith("top") else H - bh
+        return x0, y0, x0 + bw, y0 + bh
+
+    def draw(self, frame: np.ndarray, state: Dict[str, Any]) -> np.ndarray:
+        img = frame.copy()
+        if state.get("corners") is not None:
+            cv2.drawChessboardCorners(img, (self.cols, self.rows), state["corners"].reshape(-1, 1, 2).astype(np.float32), True)
+        if self.mirror:
+            img = cv2.flip(img, 1)
+        if state.get("saved"):
+            cv2.rectangle(img, (0, 0), (img.shape[1] - 1, img.shape[0] - 1), BGR_GREEN, 14)
+        box = self.target_box()
+        if box is not None:
+            cv2.rectangle(img, (box[0] + 3, box[1] + 3), (box[2] - 3, box[3] - 3), BGR_BLUE, 4)
+        y = 30
+        nxt = None if self.done else self.target[0]
+        for name, _txt in CHECK_TARGETS:
+            mark = ("[x]" if name in self.taken else "[-]" if name in self.skipped
+                    else "[>]" if name == nxt else "[ ]")
+            _put_text(img, f"{mark} {name.replace('_', ' ')}", (12, y), BGR_GREEN if mark == "[x]" else BGR_WHITE, 0.55)
+            y += 24
+        _put_text(img, state.get("status", ""), (12, y + 8), BGR_YELLOW)
+        if not self.done:
+            _put_text(img, f"Photo {len(self.saved) + 1} of {len(CHECK_TARGETS) - len(self.skipped)}: {self.target[1]}",
+                      (12, img.shape[0] - 44), BGR_WHITE)
+        _put_text(img, "SPACE save now   S skip this one   Q finish and check   ESC cancel", (12, img.shape[0] - 14),
+                  (200, 200, 200), 0.5)
+        return img
+
+
+def run_check_capture(cfg: Dict[str, Any], calib: CalibrationResult, cols: int, rows: int, device: Any,
+                      show_window: bool = True, mirror: bool = True, size: Optional[Tuple[int, int]] = None,
+                      limit_frames: Optional[int] = None) -> Optional[Path]:
+    """Guided photos for `check`. Returns the folder, or None if cancelled or nothing was saved."""
+    a = cfg["advanced"]
+    if show_window:
+        _check_display()
+    w, h = size or calib.image_size
+    cap, first, live, src_fps = open_camera(device, w, h)
+    H, W = first.shape[:2]
+    if (W, H) != tuple(calib.image_size):
+        cap.release()
+        raise ImageSizeError(f"The camera gives {W}x{H} but the calibration is for {calib.image_width}x{calib.image_height}. "
+                             "Use the same resolution (--width, --height) or check a different calibration.")
+    out_dir = Path("captures") / f"{calib.camera_name}_check_{cio.run_stamp()}"
+    session = CheckSession(cols, rows, calib, out_dir, a["max_edge_width_px"], mirror)
+    _info(f"Check photos will be saved to {out_dir}. Follow the instructions in the window "
+          f"({len(CHECK_TARGETS)} photos: center, the four corners, tilted, close).")
+    win = "camcal check"
+    t0 = time.monotonic()
+    k = 0
+    frame = first
+    aborted = False
+    try:
+        while True:
+            t = (time.monotonic() - t0) if live else k / src_fps
+            force = False
+            if show_window and k > 0:
+                key = _wait_key(1)
+                if key == 27:
+                    aborted = True
+                    break
+                if key in (ord("q"), ord("Q")):
+                    break
+                if key in (ord("s"), ord("S")):
+                    session.skip()
+                force = key == 32
+            state = session.process(frame, t, force=force)
+            if state["saved"] and not show_window:
+                _info(f"  saved {session.saved[-1]}")
+            if show_window:
+                _show(win, session.draw(frame, state))
+                try:
+                    if k > 2 and cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+                except cv2.error:
+                    pass
+            if session.done:
+                if show_window:
+                    _show(win, session.draw(frame, dict(state, status="Done! Checking...")))
+                    _wait_key(800)
+                break
+            k += 1
+            if limit_frames and k >= limit_frames:
+                break
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                if live:
+                    _err("The camera stopped sending images.")
+                break
+    finally:
+        cap.release()
+        if show_window:
+            _close_windows()
+    if aborted:
+        _info("Cancelled." + (f" The saved photos are kept in {out_dir}." if session.saved else ""))
+        return None
+    if len(session.saved) < CHECK_MIN_VIEWS:
+        _err("No check photos were saved. Hold the whole board in the blue box and keep it still for a moment.")
+        return None
+    _info(f"Took {len(session.saved)} check photo(s) in {out_dir}")
+    return out_dir
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # bad arguments exit 1 (not argparse's 2)
         self.print_usage(sys.stderr)
@@ -2314,6 +2970,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  capture     guided capture with live feedback, then calibrates (easiest)\n"
             "  calibrate   calibrate from a video file or a folder of images\n"
             "  inspect     show a calibration (the latest one by default)\n"
+            "  check       test a calibration on new photos (guides you if you give none)\n"
             "  record      record a plain video with a live overlay\n"
             "  board       make a printable checkerboard (PDF + PNG)\n"
             "advanced:\n"
@@ -2365,6 +3022,27 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print the range at which a target this size spans --min-pixels pixels")
     s.add_argument("--min-pixels", dest="min_pixels", type=float, default=1.0, metavar="N",
                    help="pixels the target must span for --target-size (default 1)")
+    _add_settings(s, solver=False)
+
+    s = sub.add_parser("check", help="test a calibration on new photos (guided if you give none)", formatter_class=fmt,
+                       description="Shows what K and D do on photos the calibration never saw: predicted vs detected "
+                                   "corners, the same prediction without distortion, and whether rows of corners are "
+                                   "straight after undistortion. Without a folder or video, opens the camera and guides "
+                                   "you through 7 photos (center, four corners, tilted, close).",
+                       epilog="examples:\n  python camcal.py check                      # guided, latest calibration\n"
+                              "  python camcal.py check new_photos/ --calibration calib_out/blackfly/latest.yaml")
+    s.add_argument("source", nargs="?", help="folder of new photos or a video (default: open the camera and guide you)")
+    s.add_argument("--calibration", help="calibration YAML to check (default: the latest)")
+    s.add_argument("--views", type=int, default=CHECK_VIEWS, help=f"most photos to check (default {CHECK_VIEWS})")
+    s.add_argument("--device", help="camera number (default 0) or a video file to replay")
+    s.add_argument("--width", type=int, help="requested width (default: the calibration's)")
+    s.add_argument("--height", type=int, help="requested height (default: the calibration's)")
+    s.add_argument("--no-mirror", action="store_true", help="do not mirror the preview")
+    s.add_argument("--no-window", action="store_true", help="no preview window (for testing with a video file)")
+    s.add_argument("--fps", help="frame rate of an image folder saved from a video stream (e.g. 5)")
+    s.add_argument("--max-edge-width", dest="max_edge_width", metavar="PX",
+                   help="skip photos blurrier than this (default 4.0; 'none' turns the check off)")
+    s.add_argument("--limit-frames", type=int, help=argparse.SUPPRESS)
     _add_settings(s, solver=False)
 
     s = sub.add_parser("record", help="record a plain video", formatter_class=fmt,
@@ -2425,6 +3103,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "sweep":
             _d, _rec, text = run_sweep(cfg, args.source, use_cache=not args.no_cache)
             print(text, end="")
+            return 0
+        if args.command == "check":
+            if args.views < 1:
+                raise ConfigError("--views must be at least 1.")
+            calib_path = Path(args.calibration) if args.calibration else find_latest_calibration(cfg)
+            calib = cio.load_calibration(calib_path)
+            cols, rows, square = _check_board(cfg, calib, bool(getattr(args, "board", None)),
+                                              getattr(args, "square", None) is not None)
+            source = args.source
+            if source is None:
+                size = None
+                if args.width or args.height:
+                    size = (args.width or calib.image_width, args.height or calib.image_height)
+                device = args.device if args.device is not None else a["record_device"]
+                source = run_check_capture(cfg, calib, cols, rows, device, show_window=not args.no_window,
+                                           mirror=not args.no_mirror, size=size, limit_frames=args.limit_frames)
+                if source is None:
+                    return 2
+            outcome = run_check(cfg, source, calib_path, (cols, rows, square), args.views)
+            print(outcome.summary, end="")
             return 0
         if args.command == "inspect":
             if args.target_size is not None and not (args.target_size > 0 and args.min_pixels > 0):

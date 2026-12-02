@@ -16,6 +16,7 @@ pip install -r requirements.txt          # once (use a virtualenv if you like)
 python camcal.py board                   # optional: print board_10x7_*.pdf at 100% and tape it to a clipboard
 python camcal.py capture --board 10x7    # follow the on-screen hints; it calibrates when done
 python camcal.py inspect                 # look at the result any time
+python camcal.py check                   # test it on 7 new photos (guided); see section 4
 ```
 
 `--board` is the number of **inner corners** across x down: squares across minus 1, squares down minus 1.
@@ -135,7 +136,7 @@ the RMS including it shown next to it. At most 10% of held-out views can be left
 the coverage before they were dropped, so you can see whether the gap is real or just a few bad views.
 
 **Uncertainty** and **Angle 1-sigma** say how well the saved numbers are known, as 1-sigma values. They
-are not graded; section 5 explains what each one means and which to use in an error analysis.
+are not graded; section 6 explains what each one means and which to use in an error analysis.
 
 Other notes you may see:
 
@@ -143,7 +144,7 @@ Other notes you may see:
 - **Few boards found**: under 5% of frames had the board. Check the inner-corner count.
 - **No ... board found ... looks like a 9x6 board**: camcal tried other sizes for you. Rerun with the `--board` it suggests.
 - **Sanity check**: the fitted numbers are not physically believable. Capture again.
-- **The bootstrap spread of fx is 4.3x the analytic estimate**: normal for real data (section 5 explains
+- **The bootstrap spread of fx is 4.3x the analytic estimate**: normal for real data (section 6 explains
   why). The reported 1-sigma values already include it.
 - **Numbered images were treated as consecutive video frames at 24 fps**: pass `--fps` if your images were
   recorded at another rate.
@@ -151,7 +152,39 @@ Other notes you may see:
 Each run also writes `report.png` showing where the board was seen, the error per frame, and the image
 before and after undistortion.
 
-## 4. Using the result
+## 4. Checking a calibration on new photos
+
+The grade in the summary already comes from views the fit never saw. `check` goes one step further: new
+photos, taken after calibrating, and pictures of what K and D actually do.
+
+```bash
+python camcal.py check                         # guided: opens the camera, asks for 7 photos, then checks
+python camcal.py check new_photos/             # or check photos you already took
+python camcal.py check new_photos/ --calibration calib_out/blackfly/latest.yaml
+```
+
+Guided mode asks for the board in the center, in each corner, tilted, and close enough to fill the screen.
+It takes each photo by itself once the board is in the blue box, sharp and still, in any order. Press S to
+skip one, SPACE to take it now, Q to finish early. For a machine-vision camera, take a few photos in
+SpinView and pass the folder. The board size and square size come from the calibration file.
+
+It saves `check.png`, `poses.png` and `check_results.csv` in `calib_out/<camera_name>/checks/<time>/`:
+
+| Picture | What it shows | Good result |
+| --- | --- | --- |
+| `check.png`, left | Detected corners and the corners K and D predict (orange arrows = error, magnified) | About 0.5 px or less, no pattern in the arrows |
+| `check.png`, middle | The same prediction with distortion turned off (D = 0) | Misses by pixels to tens of pixels toward the edges: that is what D corrects |
+| `check.png`, right | The photo undistorted with K and D, with straight lines through each row and column | Rows within about 1 px of straight |
+| `poses.png` | The camera and each board in 3-D, from above and from the side (like MATLAB's `showExtrinsics`) | Boards in front of the camera at the distances you held them |
+
+The summary grades the prediction error (GOOD < 0.5 px, OK up to 1 px, POOR above) and the straightness
+(GOOD < 1 px, OK up to 2 px). Arrows that all point the same way in one part of the image mean the lens
+model is wrong there, not just noisy. The close photo tests straightness hardest: a small board is nearly
+straight even through a strongly distorting lens.
+
+Every calibration run also writes a `poses.png` of the views it used.
+
+## 5. Using the result
 
 ```python
 from calib_io import load_calibration, Undistorter, pixels_to_rays
@@ -176,7 +209,7 @@ rays = pixels_to_rays([[640, 360], [100, 80]], calib)  # unit 3-D bearing vector
 `balance=0` crops to valid pixels and `balance=1` keeps every pixel (black borders). For fisheye lenses,
 `Undistorter(calib, fov_scale=1.2)` zooms out further.
 
-## 5. Uncertainty for error analysis
+## 6. Uncertainty for error analysis
 
 Every calibration also reports how well it is known. Nothing extra to run: it is in the `uncertainty:`
 section of `calibration.yaml`, in `latest.mat` for MATLAB, and in CSV files in the run folder. All values
@@ -267,7 +300,7 @@ python camcal.py inspect --target-size 0.3 --min-pixels 3
 This prints the range at the image center and the spread across the image, using the calibrated pixel
 angle at each point.
 
-## 6. Config reference
+## 7. Config reference
 
 `config.yaml` is optional. Command-line flags override it, and nothing ever writes to it. Unknown or
 mistyped keys stop the run immediately with a "did you mean" hint.
@@ -298,15 +331,16 @@ still saved as a standard `plumb_bob` file). It then keeps the pinhole model unl
 least 5% better. It rejects any fit with fx/fy outside 0.95-1.05 or a principal point more than 10% of the
 image from center.
 
-## 7. Output files
+## 8. Output files
 
 Each run creates `calib_out/<camera_name>/<YYYYMMDD_HHMMSS>/` containing:
 
 - `calibration.yaml`: the result (copied to `calib_out/<camera_name>/latest.yaml`)
 - `summary.txt`: the text printed at the end of the run
 - `report.png`: coverage map, error per frame, undistortion preview
+- `poses.png`: the camera and every board position in the fit, in 3-D (meters with `--square`)
 - `calibration.mat`, `intrinsics_uncertainty.csv`, `angle_uncertainty.csv`, `residuals.csv`,
-  `uncertainty.png`: the uncertainty outputs (section 5). `calibration.mat` is also copied to `latest.mat`.
+  `uncertainty.png`: the uncertainty outputs (section 6). `calibration.mat` is also copied to `latest.mat`.
 - `detections.npz`: saved board corners. Re-running on the same input with another model or `--max-frames`
   reuses them and finishes in seconds. Use `--no-cache` to force a re-scan.
 
@@ -333,7 +367,7 @@ opencv_version: 5.0.0
 camcal_version: 1.0.0
 created: '2026-11-30T12:08:22-05:00'
 frame_rate_fps: 24.0
-uncertainty:                   # section 5; abbreviated here
+uncertainty:                   # section 6; abbreviated here
   parameters: [fx, fy, cx, cy, k1, k2, p1, p2, k3]
   values: [...]
   sigma: [...]                 # 1-sigma, same order
@@ -349,7 +383,7 @@ uncertainty:                   # section 5; abbreviated here
 The first eight keys are the standard ROS `camera_info` file, so `camera_info_manager` can load it.
 `load_calibration()` also reads the old `calibrate_kb.yaml` and `macbook_calibration.yaml`.
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Problem | Fix |
 | --- | --- |
@@ -364,13 +398,14 @@ The first eight keys are the standard ROS `camera_info` file, so `camera_info_ma
 | `cv2.imshow` errors | You have `opencv-python-headless`. Run `pip uninstall opencv-python-headless opencv-python` and then `pip install opencv-python`. |
 | "Install scipy ... calibration.mat" | `pip install scipy`. Everything else works without it. |
 | Calibration takes long after "Estimating uncertainty" | The bootstrap refits 100 times. Use `--no-bootstrap` for a quick look. |
+| `check` grades POOR | Same camera settings as when you calibrated (resolution, zoom, focus)? If so, calibrate again with more views near the edges and corners, and check that the board is flat. |
 | Want to check the tests | `python -m pytest -q` (about 4 minutes), or `python -m pytest -q -m "not slow"` (about a minute). |
 
 **Advanced: how many frames are enough?** `python camcal.py sweep <video> --board 10x7` fits with 5, 10,
 15... frames and plots training against held-out error (`sweep.png`). It prints a recommended
 `max_frames` and never writes a calibration file.
 
-## 9. Legacy script map
+## 10. Legacy script map
 
 The original scripts are in `legacy/` for reference.
 

@@ -378,7 +378,7 @@ def test_9b_guided_capture_replay(tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- 10. CLI and config
-@pytest.mark.parametrize("cmd", [[], ["capture"], ["calibrate"], ["inspect"], ["record"], ["board"], ["sweep"]])
+@pytest.mark.parametrize("cmd", [[], ["capture"], ["calibrate"], ["inspect"], ["check"], ["record"], ["board"], ["sweep"]])
 def test_10_help_exits_zero(cmd, capsys):
     with pytest.raises(SystemExit) as e:
         cc.main(cmd + ["--help"])
@@ -896,3 +896,103 @@ def test_u7_fps_sets_frame_times_for_image_folders(tmp_path):
     (d / "timestamps.json").write_text(json.dumps({f"oryx-{1000 + k}.png": k * 0.25 for k in range(40)}))
     s = cio.FrameSource(d, fps=5)
     assert s._times[1] == 0.25 and "timestamps.json" in s.timing_note
+
+
+# --------------------------------------------------------------------------- check (validate on new photos)
+def _dets(views):
+    return [cc.Detection(i, f"v{i}", None, c, None) for i, c in enumerate(views)]
+
+
+def test_k1_straightness_and_true_calibration_pass():
+    assert cc.line_deviation(np.column_stack([np.arange(10.0), 2 * np.arange(10.0) + 1])) < 1e-9
+    arc = np.column_stack([np.arange(-5.0, 6.0), 0.1 * np.arange(-5.0, 6.0) ** 2])
+    assert 1.0 < cc.line_deviation(arc) < 2.0
+    for model, D in (("plumb_bob", PB_D), ("equidistant", EQ_D)):
+        _obj, views, _ = synth_views(model, K_TRUE, D, n=10, seed=31, noise=0.05)
+        calib = cio.CalibrationResult("t", W, H, model, K_TRUE, cio.normalize_distortion(D, model))
+        vs, notes = cc.analyze_check_views(calib, _dets(views), COLS, ROWS, None)
+        assert not notes and len(vs) == 10
+        assert max(v.rms for v in vs) < 0.12  # only the simulated noise is left
+        assert max(v.straight_after for v in vs) < 0.3  # undistorted rows are straight
+        assert max(v.distortion_shift for v in vs) > 8.0  # and the lens really does bend them
+        assert max(v.straight_before for v in vs) > max(v.straight_after for v in vs)
+
+
+def test_k2_check_catches_a_wrong_calibration():
+    _obj, views, _ = synth_views("plumb_bob", K_TRUE, PB_D, n=10, seed=32, noise=0.05)
+    pooled = lambda vs: float(np.sqrt(np.mean(np.concatenate([v.err for v in vs]) ** 2)))  # noqa: E731
+    good = cio.CalibrationResult("t", W, H, "plumb_bob", K_TRUE, PB_D)
+    no_d = cio.CalibrationResult("t", W, H, "plumb_bob", K_TRUE, np.zeros((1, 5)))
+    vs_good, _ = cc.analyze_check_views(good, _dets(views), COLS, ROWS, None)
+    vs_bad, _ = cc.analyze_check_views(no_d, _dets(views), COLS, ROWS, None)
+    # ignoring the distortion: the board pose soaks up part of the error, but it is still >10x worse,
+    # and the rows stay bowed after "undistorting" (the straightness test does not depend on the pose)
+    assert pooled(vs_good) < 0.1 and pooled(vs_bad) > 10 * pooled(vs_good)
+    assert max(v.straight_after for v in vs_bad) > 3 * max(v.straight_after for v in vs_good)
+
+
+def test_k3_check_command_on_new_photos(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    render_views(tmp_path / "cal", 40, COLS, ROWS, seed=25)
+    render_views(tmp_path / "new", 5, COLS, ROWS, seed=77)
+    assert cc.main(["calibrate", "cal", "--board", f"{COLS}x{ROWS}", "--square", "0.02", "--camera-name", "syn",
+                    "--no-bootstrap"]) == 0
+    run = next(p for p in (tmp_path / "calib_out" / "syn").iterdir() if p.name[:2] == "20")
+    assert (run / "poses.png").is_file()  # MATLAB-style camera/board plot of the calibration views
+    capsys.readouterr()
+    # no --board: the board (and square size) come from the calibration file
+    assert cc.main(["check", "new", "--camera-name", "syn"]) == 0
+    out = capsys.readouterr().out
+    assert "Prediction" in out and "-> GOOD" in out and "Straightness" in out and "m away" in out
+    chk = next((tmp_path / "calib_out" / "syn" / "checks").iterdir())
+    for f in ("check.png", "poses.png", "check_results.csv", "summary.txt"):
+        assert (chk / f).is_file(), f
+    rows = (chk / "check_results.csv").read_text().splitlines()
+    assert rows[0].startswith("photo,error_rms_px") and len(rows) == 6
+    # photos at another resolution are refused with a clear message
+    render_views(tmp_path / "big", 3, COLS, ROWS, size=(800, 600), seed=5)
+    assert cc.main(["check", "big", "--camera-name", "syn"]) == 1
+    assert "calibration is for 640x480" in capsys.readouterr().err
+
+
+def test_k4_guided_check_targets():
+    calib = cio.CalibrationResult("t", W, H, "plumb_bob", K_TRUE, PB_D)
+    s = cc.CheckSession(COLS, ROWS, calib, Path("unused"), 4.0, mirror=True)
+    g = cc.make_object_points(COLS, ROWS, 1.0)[:, :2]
+
+    def board_at(cx, cy, width):
+        c = g - g.mean(axis=0)
+        return c * (width / np.ptp(c[:, 0])) + [cx, cy]
+
+    assert s.target_reached("center", board_at(W / 2, H / 2, 300), 5.0)[0]
+    assert not s.target_reached("center", board_at(W / 2, H / 2, 300), 40.0)[0]  # must face the camera
+    assert s.target_reached("tilted", board_at(W / 2, H / 2, 300), 40.0)[0]
+    # mirrored preview: a board in the image's top-RIGHT is the screen's top-LEFT
+    tr = board_at(W - 170, 110, 300)
+    assert s.target_reached("top_left", tr, 0.0)[0] and not s.target_reached("top_right", tr, 0.0)[0]
+    assert cc.CheckSession(COLS, ROWS, calib, Path("u"), 4.0, mirror=False).target_reached("top_right", tr, 0.0)[0]
+    assert s.target_reached("close", board_at(W / 2, H / 2, 0.7 * W), 0.0)[0]
+    s.skip()
+    assert s.skipped == ["center"] and s.target[0] == "top_left" and not s.done
+
+
+def test_k5_guided_check_replay(tmp_path, monkeypatch, capsys):
+    """Replays a video as if it were the live camera: photos are taken and checked without a window."""
+    monkeypatch.chdir(tmp_path)
+    render_views(tmp_path / "cal", 40, COLS, ROWS, seed=25)
+    assert cc.main(["calibrate", "cal", "--board", f"{COLS}x{ROWS}", "--camera-name", "syn", "--no-bootstrap",
+                    "--no-report"]) == 0
+    render_views(tmp_path / "poses", 8, COLS, ROWS, seed=41)
+    vw = cv2.VideoWriter(str(tmp_path / "replay.avi"), cv2.VideoWriter_fourcc(*"MJPG"), 10, (640, 480))
+    for p in sorted((tmp_path / "poses").glob("*.png")):
+        img = cv2.imread(str(p))
+        for _ in range(8):  # held still for a moment
+            vw.write(img)
+    vw.release()
+    capsys.readouterr()
+    code = cc.main(["check", "--device", str(tmp_path / "replay.avi"), "--no-window", "--camera-name", "syn"])
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    taken = sorted((tmp_path / "captures").iterdir())[0]
+    photos = sorted(taken.glob("check_*.png"))
+    assert photos and "Prediction" in out.out and "check_01_" in out.out
